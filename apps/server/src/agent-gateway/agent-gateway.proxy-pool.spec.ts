@@ -15,7 +15,7 @@ function setup() {
   const prisma = { $transaction: jest.fn(async (fn) => fn(tx)), node: { findUnique: jest.fn() }, user: { findMany: jest.fn(async () => []), findUnique: jest.fn() } };
   const access = { getNodeBindings: jest.fn(async () => [{ lineId: directId, keyId: 'key', userId: 'user', username: directLogin, password: 'fixture', whitelistIps: ['192.0.2.1'] }, { lineId: relayId, keyId: 'key', userId: 'user', username: relayLogin, password: 'fixture', whitelistIps: ['192.0.2.1'] }]) };
   const service = new AgentService(prisma as never, undefined, undefined, undefined, access as unknown as ProxyPoolAccessService);
-  const persist = (records: Array<{ userUuid: string; uploadTotal: string; downloadTotal: string }>) => (service as unknown as { persistTrafficSnapshots: (node: string, snapshots: Array<{ userUuid: string; uploadTotal: string; downloadTotal: string }>, fallback: { id: string; trafficRate: number }) => Promise<unknown> }).persistTrafficSnapshots('node', records, { id: 'first-vless', trafficRate: 99 });
+  const persist = (records: Array<{ userUuid: string; uploadTotal: string; downloadTotal: string }>) => (service as unknown as { persistTrafficSnapshots: (node: string, snapshots: Array<{ userUuid: string; uploadTotal: string; downloadTotal: string }>, sample: undefined, fallback: { id: string; trafficRate: number }) => Promise<unknown> }).persistTrafficSnapshots('node', records, undefined, { id: 'first-vless', trafficRate: 99 });
   return { service, prisma, access, tx, cursors, persist };
 }
 describe('代理池线路绑定与精确账务', () => {
@@ -30,7 +30,7 @@ describe('代理池线路绑定与精确账务', () => {
     tx.user.update.mockClear(); tx.proxyKey.update.mockClear(); await persist(records);
     expect(tx.user.update).not.toHaveBeenCalled(); expect(tx.proxyKey.update).not.toHaveBeenCalled();
     await persist([{ userUuid: relayLogin, uploadTotal: '2', downloadTotal: '3' }]);
-    expect(tx.user.update).toHaveBeenCalledWith({ where: { id: 'user' }, data: { trafficUsedBytes: { increment: 10n } } });
+    expect(tx.user.update).not.toHaveBeenCalled();
   });
   it('malformed、未知和跨节点新身份推进游标但不得退回节点首线路计费', async () => {
     const { tx, persist } = setup();

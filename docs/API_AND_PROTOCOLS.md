@@ -520,6 +520,8 @@ Agent 收到后原子落盘（临时文件 + rename），并与最近一次配�
   - 仅当管理员显式开启 `allowLanAccess: true` 时，私网拦截规则放行，允许通过代理访问落地内网设备。
 
 #### 3. 遥测心跳与流量上报 (`heartbeat`) —— Agent -> Master (每 5~10 秒)
+
+协议仍为 v2。WS `heartbeat.data.trafficSample` 可选，含 `generation`、`sequence` 和 `kernelInstanceId`。HTTP `POST /agent/poll` 使用可选 `X-Riri-Traffic-Sample` 请求头，格式为 `generation.sequence.kernelInstanceId`。代次和序号为正的有符号 64 位十进制字符串，实例 ID 为最多 64 个大写 Base32 字符。旧 Master 可忽略这些字段。新 Master 对旧 Agent 只计超过历史高水位的方向差值。节点首份带代次样本遇到旧游标时仅建立新基线，之后只接收有效且前进的样本。旧代次、已接收序号、同代次实例冲突及缺失或无效的标记不影响健康和配置。空流量报告不推进账务水位。
 ```json
 {
   "type": "heartbeat",
@@ -547,7 +549,7 @@ Agent 收到后原子落盘（临时文件 + rename），并与最近一次配�
 
 > **实现状态**：`cpuUsage` / `memoryUsage` / `bandwidthRate` / `uploadRate` / `downloadRate` / `trafficSnapshots` 均已实现 ⭐。Agent 通过 gopsutil 以 1 秒差分拆分网卡上行与下行速率，并保留 `bandwidthRate = uploadRate + downloadRate`；计数器回绕或采样异常时对应速率为 0。Agent 通过 Sing-box `experimental.v2ray_api` 的本地 gRPC `StatsService.QueryStats(reset=false)` 读取累计用户计数，Master 按节点与原始凭证维护 `TrafficCursor` 并计算增量，因此 Agent 不会因断线、重试或 Master 暂时不可用而清零统计数据。`uploadTotal` / `downloadTotal` 使用十进制字符串；统计用户名称当前使用入站配置中的邮箱，Master 同时兼容按 UUID 或邮箱回查用户。共享密码模式的 Shadowsocks 入站没有可区分的用户身份，不产生按用户记录。
 >
-> **落库约束**：Master 对同一节点的心跳按顺序处理，积压时仅保留最新遥测和累计快照；累计值相等不生成流水，计数器下降则按重启/重置处理并记录告警。未知凭证只建立游标基线，不计费。`TrafficLog.upload/download` 始终记录物理增量，用户与订阅配额按归属线路的 `trafficRate` 折算值批量扣减；没有归属线路时倍率按 `1.0` 处理。协议代理/异构桥接的内部凭证只更新 `TrafficCursor`，不生成流水或扣费。Master 写入流水时优先关联 ACTIVE 入口线路；没有入口线路时回退到 ACTIVE `RELAY + BLIND_FORWARD` 出口承载线路。`TrafficLog`、`Subscription.trafficUsedBytes`、`User.trafficUsedBytes` 与 `TrafficCursor` 在同一短事务内提交。节点遥测、速率聚合与流量账务分开落库，速率历史保留 30 天并由低频巡检清理。
+> **落库约束**：Master 在异步读取前入队，同节点只有一个心跳处理器。同代次积压合并较高序号的非空样本，跨代次保留待提交样本。累计值相等不生成流水，同代次下降保留该方向高水位并告警。未知凭证只建立游标基线，不计费。`TrafficLog.upload/download` 始终记录物理增量，用户与订阅配额按归属线路的 `trafficRate` 折算值批量扣减；没有归属线路时倍率按 `1.0` 处理。协议代理/异构桥接的内部凭证只更新 `TrafficCursor`，不生成流水或扣费。Master 写入流水时优先关联 ACTIVE 入口线路；没有入口线路时回退到 ACTIVE `RELAY + BLIND_FORWARD` 出口承载线路。`TrafficSampleWatermark`、`Subscription.trafficUsedBytes`、`User.trafficUsedBytes` 与 `TrafficCursor` 在同一短事务内提交，成功后生成物理及计费小时增量。节点遥测、速率聚合与流量账务分开落库，速率历史保留 30 天并由低频巡检清理。
 >
 > **内核与版本字段（v0.3.0，可选，向后兼容）**：`kernelRunning`（内核进程存活）、`appliedConfigVersion`（当前生效配置版本，对应 `config_sync.version`）、`lastError`（最近一次失败原因：check 失败/启动失败/异常退出采样 stderr 尾部 8KB；空串或省略表示无错误）、`agentVersion`、`osArch`、`kernelVersion`（内核未拉起或探测中可省略或上报空串，Master 网关自适应放行并保留最新有效值）。Master 落 `Node.kernelRunning` / `Node.configError` / `Node.agentVersion` / `Node.osArch` / `Node.kernelVersion`；旧版 Agent 不携带这些字段，对应列保持原值。
 >

@@ -419,6 +419,10 @@ artifacts/packages/
 
 **自动回退机制**：若用户未在 `.env` 中显式指定 `TELEMETRY_DATABASE_URL`，系统服务与部署脚本将自动推导同目录下的 `telemetry.db` 或 `dev-telemetry.db`，确保开箱即用平滑兼容。
 
+**流量快照代次升级**：Agent 将 `traffic-generation` 写入实际 Sing-box 配置文件所在的持久目录。容器升级和节点迁移应保留该文件。写入失败时内核和健康心跳继续，流量暂停并记录告警。已计量节点丢失文件后应恢复原文件，无法恢复时使用新的节点身份重新纳管。源码和两个 Docker 镜像的 Sing-box/Agent 构建阶段使用 Go 1.26.12 或更高兼容补丁版本。
+
+先发布 Agent 产物，再发布 Master 产物。生产执行前冷备双库和运行资源，先部署新 Master，再分批替换 Agent。HTTP 反代须保留 `X-Riri-Traffic-Sample`。旧 Agent 真实重启后，回退方向在追平旧水位前可能少记。灰度对照内核、游标、小时桶及配额，并核对真实内核重启和拒收日志。异常时暂停后续批次并保留账务水位。此版本不回算历史配额。
+
 **平滑升级与自动化数据迁移**：
 1. 部署与启动时，Master 自动通过 `node prisma/deploy-databases.js` 统一执行：
    - 步骤 1：部署 `telemetry.db` 结构迁移（`prisma migrate deploy --schema=prisma/telemetry/schema.prisma`）。

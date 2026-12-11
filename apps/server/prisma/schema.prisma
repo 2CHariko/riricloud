@@ -182,6 +182,7 @@ model Node {
   landingLines          Line[]                 @relation("LineLandingNode")
   trafficLogs           TrafficLog[]
   trafficCursors        TrafficCursor[]
+  trafficSample         TrafficSampleWatermark?
   binaryDeploymentTasks BinaryDeploymentTask[]
   mirrorSites           MirrorSite[]
 
@@ -221,12 +222,22 @@ model TrafficCursor {
   credential    String
   uploadTotal   BigInt   @default(0)
   downloadTotal BigInt   @default(0)
+  generation    BigInt?
   updatedAt     DateTime @updatedAt
 
   node Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
 
   @@unique([nodeId, credential])
   @@index([nodeId, updatedAt])
+}
+
+model TrafficSampleWatermark {
+  nodeId           String @id
+  generation       BigInt
+  kernelInstanceId String
+  sequence         BigInt
+
+  node Node @relation(fields: [nodeId], references: [id], onDelete: Cascade)
 }
 
 model Plan {

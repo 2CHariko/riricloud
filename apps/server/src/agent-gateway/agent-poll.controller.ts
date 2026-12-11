@@ -12,7 +12,11 @@ export class AgentPollController {
   constructor(private readonly agentService: AgentService) {}
 
   @Post('poll')
-  poll(@Headers('x-agent-token') token: string | undefined, @Body() dto: AgentPollDto) {
-    return this.agentService.poll(token, dto);
+  poll(
+    @Headers('x-agent-token') token: string | undefined,
+    @Body() dto: AgentPollDto,
+    @Headers('x-riri-traffic-sample') trafficSample?: string | string[]
+  ) {
+    return this.agentService.poll(token, dto, trafficSample);
   }
 }

@@ -67,21 +67,22 @@ type heartbeatTraffic struct {
 }
 
 type heartbeatData struct {
-	ProtocolVersion  int                  `json:"protocolVersion"`
-	CPUUsage         float64              `json:"cpuUsage"`
-	MemoryUsage      float64              `json:"memoryUsage"`
-	BandwidthRate    float64              `json:"bandwidthRate"`
-	UploadRate       float64              `json:"uploadRate"`
-	DownloadRate     float64              `json:"downloadRate"`
-	KernelRunning    bool                 `json:"kernelRunning"`        // 内核进程存活（可选字段，向后兼容）
-	AppliedVersion   int64                `json:"appliedConfigVersion"` // 当前生效配置版本（可选字段）
-	LastError        string               `json:"lastError,omitempty"`  // 最近一次失败原因（可选字段，空串省略）
-	AgentVersion     string               `json:"agentVersion,omitempty"`
-	OSArch           string               `json:"osArch,omitempty"`
-	KernelVersion    string               `json:"kernelVersion,omitempty"`
-	TrafficSnapshots []heartbeatTraffic   `json:"trafficSnapshots"`
-	Capabilities     []string             `json:"capabilities,omitempty"`
-	OnlineDevices    []devices.ReportItem `json:"onlineDevices"`
+	ProtocolVersion  int                    `json:"protocolVersion"`
+	CPUUsage         float64                `json:"cpuUsage"`
+	MemoryUsage      float64                `json:"memoryUsage"`
+	BandwidthRate    float64                `json:"bandwidthRate"`
+	UploadRate       float64                `json:"uploadRate"`
+	DownloadRate     float64                `json:"downloadRate"`
+	KernelRunning    bool                   `json:"kernelRunning"`        // 内核进程存活（可选字段，向后兼容）
+	AppliedVersion   int64                  `json:"appliedConfigVersion"` // 当前生效配置版本（可选字段）
+	LastError        string                 `json:"lastError,omitempty"`  // 最近一次失败原因（可选字段，空串省略）
+	AgentVersion     string                 `json:"agentVersion,omitempty"`
+	OSArch           string                 `json:"osArch,omitempty"`
+	KernelVersion    string                 `json:"kernelVersion,omitempty"`
+	TrafficSample    *singbox.TrafficSample `json:"trafficSample,omitempty"`
+	TrafficSnapshots []heartbeatTraffic     `json:"trafficSnapshots"`
+	Capabilities     []string               `json:"capabilities,omitempty"`
+	OnlineDevices    []devices.ReportItem   `json:"onlineDevices"`
 }
 
 type mirrorRequest struct {
@@ -699,17 +700,16 @@ func (c *Client) heartbeatLoop(ctx context.Context, conn *websocket.Conn) error 
 			// 采集含 1 秒采样窗口，放行到 goroutine 避免阻塞 ticker
 			sample := telemetry.Collect()
 			var kernel singbox.Status
-			var statsAddr string
 			var supportsClash bool
 			if c.singboxMgr != nil {
 				kernel = c.singboxMgr.Status()
-				statsAddr = c.singboxMgr.StatsAddress()
 				supportsClash = c.singboxMgr.SupportsClashAPI()
 			}
 			var trafficSnapshots []trafficstats.Record
+			var trafficSample *singbox.TrafficSample
 			var err error
-			if c.traffic != nil && statsAddr != "" {
-				trafficSnapshots, err = c.traffic.Collect(ctx, statsAddr)
+			if c.traffic != nil && c.singboxMgr != nil {
+				trafficSnapshots, trafficSample, err = c.singboxMgr.CollectTraffic(ctx, c.traffic.Collect)
 			}
 			if err != nil {
 				now := time.Now()
@@ -740,6 +740,7 @@ func (c *Client) heartbeatLoop(ctx context.Context, conn *websocket.Conn) error 
 				AgentVersion:     c.version,
 				OSArch:           c.osArch,
 				KernelVersion:    kernel.Version,
+				TrafficSample:    trafficSample,
 				TrafficSnapshots: make([]heartbeatTraffic, 0, len(trafficSnapshots)),
 				Capabilities:     capabilities,
 				OnlineDevices:    make([]devices.ReportItem, 0),

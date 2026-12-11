@@ -77,6 +77,9 @@ type Manager struct {
 	desiredOperationID string
 	appliedOperationID string
 	kernelInstanceID   string
+	trafficMu          sync.Mutex // 串行采样，保证同一内核的序号按采样顺序分配
+	trafficGeneration  int64
+	trafficSequence    int64
 	startedAt          time.Time
 	upgradeMu          sync.Mutex // 串行化二进制升级，避免并行替换同一目标文件
 	wantRun            bool
@@ -270,14 +273,8 @@ func (m *Manager) ClashAPISecret() string {
 	return strings.TrimSpace(root.Experimental.ClashAPI.Secret)
 }
 
-// StatsAddress 返回当前配置里的 V2Ray API 地址；未配置时使用本地默认地址。
-func (m *Manager) StatsAddress() string {
-	m.mu.Lock()
-	conf := m.appliedConf
-	if conf == nil {
-		conf = m.desiredConf
-	}
-	m.mu.Unlock()
+// statsAddress 从实际运行配置读取统计地址。
+func statsAddress(conf []byte) string {
 	if len(conf) == 0 {
 		return stats.DefaultAddress
 	}
@@ -927,6 +924,10 @@ func (m *Manager) spawn(conf []byte, version int64) error {
 	operationID := m.desiredOperationID
 	m.mu.Unlock()
 	kernelID := logging.NewInstanceID()
+	generation, err := nextTrafficGeneration(filepath.Join(dir, "traffic-generation"))
+	if err != nil {
+		m.log.WithError(err).Warn("could not persist traffic generation; traffic reporting suspended")
+	}
 	stdoutWriter := newLineLogWriter(m, false)
 	stderrWriter := newLineLogWriter(m, true)
 	fields := logrus.Fields{"kernelInstanceId": kernelID, "operationId": operationID, "configVersion": version}
@@ -949,6 +950,8 @@ func (m *Manager) spawn(conf []byte, version int64) error {
 	m.appliedConf = append([]byte(nil), conf...)
 	m.appliedVer = version
 	m.kernelInstanceID = kernelID
+	m.trafficGeneration = generation
+	m.trafficSequence = 0
 	m.appliedOperationID = operationID
 	m.startedAt = time.Now()
 	// 拉起成功即代表当前无故障（崩溃退避循环恢复、主动重启均走这里）：
