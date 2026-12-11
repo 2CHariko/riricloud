@@ -72,6 +72,10 @@ Linux 开发机使用系统环境安装 Node.js、pnpm 与 Go，不在仓库内�
 
 ### 3.2 安全依赖审计说明
 
+**2026-12-12 补充**：`react-router-dom` 及同版 `react-router` 的最低版本提升到 7.18.5，锁文件解析到 7.18.7。Server 的直接 `ws` 依赖最低为 8.23.0，锁文件解析到 8.23.2，NestJS WebSocket 平台适配器的旧版 `ws` 依赖由根 `pnpm.overrides` 锁定到 8.23.0。对 ESLint 等间接引入的受影响 `cross-spawn` 7.x 锁定 7.1.1，对 Prisma 配置及表单校验适配器间接引入的受影响 `effect` 3.x 锁定 3.22.1。锁文件经过冻结安装和完整依赖树审计，安全门禁继续阻断未获豁免的 High 和 Critical 告警。
+
+Go 构建和可达性扫描的最低补丁版本更新为 1.26.12，修复 `GO-2026-7049`、`GO-2026-7051` 和 `GO-2026-7052`。Agent 同步采用 `golang.org/x/net@v0.64.0`，两个 Dockerfile 的 Agent 和 Sing-box 构建阶段使用相同的官方镜像摘要。暂存区 ESLint 检查通过 Node 直接启动仓库依赖的 ESLint，以免 Windows 的命令包装脚本在新版 `cross-spawn` 下误解析路径。
+
 **2026-10-06 补充 — `proxy-addr` / `source-map-js` 安全补丁锁定**：证书管理 PR 的 CI 揭示既有传递依赖新披露的 Critical/High 告警。`proxy-addr@2.0.7` 经 NestJS/Express 引入，受 [GHSA-jqcg-44mw-7w3h](https://github.com/advisories/GHSA-jqcg-44mw-7w3h) 的 IPv4 映射 IPv6 信任网段绕过影响；`source-map-js@1.2.1` 经 PostCSS/Vite 工具链引入，受 [GHSA-68fv-2mgg-jv7q](https://github.com/advisories/GHSA-68fv-2mgg-jv7q) 的索引 source map 拒绝服务影响。根 `pnpm.overrides` 分别锁定官方修复补丁 `2.0.8` / `1.2.2` 并同步锁文件，不新增依赖或忽略项。上游自行采用修复版本后应移除相应临时 override，持续由安全 CI 复核。
 
 截至 **2026-09-06**，`pnpm audit --prod` 仅报告一条已在根 `package.json` 忽略清单中登记的 High advisory：`deepmerge-ts` 经 `prisma -> @prisma/config` 引入（`GHSA-ggr8-5vv4-36mx`）。该依赖只存在于 Prisma CLI/config 合并链路，不进入 RiriCloud 的业务请求合并路径；业务线路与订阅配置使用服务端显式校验和本地合并函数。残余风险由 Prisma 版本升级、`pnpm audit --prod` 和发布门禁持续复核，若调用链或上游修复状态变化，必须移除忽略项或重新评估。
@@ -154,6 +158,6 @@ Docker 与发行包中的 Sing-box 使用 `with_v2ray_api,with_utls,with_quic,wi
 
 ### 6.3 Go 标准库安全补丁基线
 
-Agent最低Go补丁基线为1.26.11，两个Dockerfile的Sing-box/Agent构建阶段统一锁定官方1.26.11-bookworm及相同多架构digest，CI的编译和安全扫描均读取go.mod。本轮只更新工具链补丁，不改第三方依赖或Sing-box/Cronet版本。旧Windows便携Go1.27.0仍可能被dev-env选中；本轮验证显式使用独立校验安装的Go1.26.11，系统工具链不被覆盖。源码govulncheck以可达路径为门禁，模块/二进制保守告警单独留证，不能称为完全没有第三方advisory。
+Agent 的最低 Go 补丁基线为 1.26.12。两个 Dockerfile 的 Sing-box 和 Agent 构建阶段锁定同一官方 Bookworm 多架构摘要，CI 编译与安全扫描读取 `go.mod`。使用 Windows 便携工具链做安全验证时应核对其实际补丁版本。源码 `govulncheck` 按可达路径阻断，模块和二进制的保守告警分别记录。
 
 自建线路的专用账号拨测另要求逐用户计量：SS 共享模式在执行前返回明确不可计量结果，SS2022 multi-user 继续由真实账号派生认证；这不改变外部资源的客户端编译能力。原生验收另外使用 VMess 对两种自建中继做真实 entry/landing 两进程测试，配置来自生产网关和订阅编译器，不以单跳认证替代路由证据。

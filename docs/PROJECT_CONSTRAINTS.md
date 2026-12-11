@@ -29,7 +29,7 @@ Linux 是本项目的首选本地开发环境，Node.js、pnpm 与 Go 必须安�
 
 - Node.js `>=20.0.0`（推荐使用与 CI 一致的 22.x）。
 - pnpm `9.15.9`（根 `package.json` 的 `packageManager` 为唯一版本来源），通过系统 npm 全局安装。
-- Go `>=1.26`，以 `apps/agent/go.mod` 的 `go 1.26.11` 为最低兼容基线。
+- Go `>=1.26`，以 `apps/agent/go.mod` 的 `go 1.26.12` 为最低兼容基线。
 - Linux 不得通过 `.npmrc`、`scripts/dev-env.sh` 或其他脚本把运行时、pnpm store、npm cache、Prisma cache 或 Go cache 重定向到仓库内；项目依赖本身仍按 pnpm Workspace 安装到本地 `node_modules`。
 - `source scripts/dev-env.sh` 在 Linux 下必须保持系统 `PATH` 与用户默认缓存不变。`.cache/`、`.tools/` 只用于 Windows Git Bash 兼容场景和临时构建产物，不作为 Linux 工具链来源。
 - CI 使用 runner 提供的 Node.js、pnpm、Go 与缓存，不依赖开发机 `.cache/` 或 `.tools/`。
