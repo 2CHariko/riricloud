@@ -19,6 +19,7 @@
 
 | 规划名称 | 目标版本 | 创建日期 | 任务进度 |
 | :--- | :--- | :--- | :--- |
+| [修复物理流量重复入账](./fix-traffic-sample-order.md) | `Unreleased` | 2026-12-12 | 4/5 (80%) |
 | [无公网 IP 主机（NAT/家宽）作为落地节点与反向穿透隧道全链路实现](./nat-landing-node-reverse-tunnel.md) | `Unreleased` | 2026-09-13 | 25/34 (74%) |
 | [NAT 落地 WireGuard 未来扩展](./nat-wireguard-future.md) | `未排期（未来扩展）` | 2026-11-17 | 0/4 (0%) |
 | [节点镜像外部出口与部署验收](./node-mirror-deployment-acceptance.md) | `部署验收待排期` | 2026-11-17 | 0/12 (0%) |

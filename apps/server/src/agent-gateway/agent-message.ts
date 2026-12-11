@@ -56,6 +56,7 @@ export interface HeartbeatData {
   memoryUsage: number;
   bandwidthRate: number;
   trafficSnapshots: HeartbeatTrafficSnapshot[];
+  trafficSample?: unknown;
   // 可选字段：拆分后的节点网卡上行/下行速率（bytes/s），旧版 Agent 不上报
   uploadRate?: number;
   downloadRate?: number;

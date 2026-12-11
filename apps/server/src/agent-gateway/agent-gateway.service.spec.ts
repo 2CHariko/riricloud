@@ -969,10 +969,10 @@ describe('AgentGatewayService', () => {
     expect(txUserUpdate).not.toHaveBeenCalled();
     expect(txSubscriptionUpdate).not.toHaveBeenCalled();
     expect(txTrafficCursorUpsert).toHaveBeenCalledTimes(4);
-    for (const [index, value] of credentials.entries()) {
+    for (const value of credentials) {
       expect(txTrafficCursorUpsert).toHaveBeenCalledWith(expect.objectContaining({
         where: { nodeId_credential: { nodeId: 'node-2', credential: value } },
-        update: { uploadTotal: BigInt(index * 20 + 10), downloadTotal: BigInt(index * 20 + 20) }
+        update: { uploadTotal: 100n, downloadTotal: 100n, generation: null }
       }));
     }
     expect((service as unknown as { trafficCounterResetCount: number }).trafficCounterResetCount).toBe(resetCount);
@@ -1024,7 +1024,7 @@ describe('AgentGatewayService', () => {
     for (const reported of [...wrongCredentials, correctCredential]) {
       expect(txTrafficCursorUpsert).toHaveBeenCalledWith(expect.objectContaining({
         where: { nodeId_credential: { nodeId: 'node-2', credential: reported } },
-        update: { uploadTotal: 10n, downloadTotal: 20n }
+        update: { uploadTotal: 10n, downloadTotal: 20n, generation: null }
       }));
     }
   });
@@ -1146,7 +1146,7 @@ describe('AgentGatewayService', () => {
     expect(txTrafficCursorUpsert).toHaveBeenCalledTimes(1);
   });
 
-  it('累计快照支持丢失中间样本并处理单方向计数器重置', async () => {
+  it('旧版累计快照单方向下降时只增加另一方向并保留高水位', async () => {
     txUserFindMany.mockResolvedValue([{ id: 'user-1', uuid: user.uuid, email: user.email }]);
     txTrafficCursorFindMany.mockResolvedValue([
       { credential: user.uuid, uploadTotal: 1000n, downloadTotal: 2000n }
@@ -1159,7 +1159,7 @@ describe('AgentGatewayService', () => {
       trafficSnapshots: [{ userUuid: user.uuid, uploadTotal: '25', downloadTotal: '2500' }]
     });
     expect(service.getBufferedTrafficHourlyMetrics()).toEqual([
-      expect.objectContaining({ upload: 25n, download: 500n })
+      expect.objectContaining({ upload: 0n, download: 500n })
     ]);
   });
 
@@ -1381,8 +1381,9 @@ describe('AgentGatewayService', () => {
 
   it('写入失败时保留最新心跳并安排指数退避重试', async () => {
     prisma.node.update.mockRejectedValue(new Error('database is busy'));
+    const retrying = new AgentGatewayService(prisma as never);
 
-    await expect(service.handleHeartbeat('retry-node', {
+    await expect(retrying.handleHeartbeat('retry-node', {
       protocolVersion: 2,
       cpuUsage: 1,
       memoryUsage: 2,
@@ -1390,10 +1391,10 @@ describe('AgentGatewayService', () => {
       trafficSnapshots: []
     })).rejects.toThrow('database is busy');
 
-    const pending = (service as unknown as { pendingHeartbeats: Map<string, { data: HeartbeatData }> }).pendingHeartbeats;
-    expect(pending.get('retry-node')?.data.cpuUsage).toBe(1);
+    const pending = (retrying as unknown as { pendingHeartbeats: Map<string, Array<{ data: HeartbeatData }>> }).pendingHeartbeats;
+    expect(pending.get('retry-node')?.[0]?.data.cpuUsage).toBe(1);
 
-    service.onModuleDestroy();
+    await retrying.onModuleDestroy();
     prisma.node.update.mockResolvedValue(undefined);
   });
 

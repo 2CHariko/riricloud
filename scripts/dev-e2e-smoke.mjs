@@ -10,6 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { bindable } from './dev-e2e-readiness.mjs';
 import { readAdminCookie } from './dev-e2e-sync-resource.mjs';
+import stats from './proxy-pool-stats.cjs';
 
 const host = '127.0.0.1';
 const api = '/api/v1';
@@ -60,7 +61,7 @@ async function prepare(base, scratch) {
     body: {
       name, type: 'DIRECT', protocolType: 'SHADOWSOCKS', status: 'ACTIVE', isPublic: true, listen: host,
       entryNodeId: node.id, entryPort, allowLanAccess: true,
-      params: { mode: 'single', method: 'aes-128-gcm', password: randomBytes(24).toString('hex') }
+      params: { mode: 'multi-user', method: '2022-blake3-aes-128-gcm', password: randomBytes(16).toString('base64') }
     }
   });
   await writeFile(join(scratch, 'fixture.json'), JSON.stringify({ nodeId: node.id, entryPort }), { mode: 0o600 });
@@ -125,6 +126,58 @@ async function verifyUdp(clientPort, targetPort, nonce) {
   }
 }
 
+async function trafficAccounting(scratch, fixture, config) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const endpoint = /^127\.0\.0\.1:(\d+)$/.exec(config.experimental?.v2ray_api?.listen);
+  assert(endpoint, 'loopback-stats-listener');
+  const email = process.env.SEED_USER_EMAIL;
+  const credential = config.experimental.v2ray_api.stats.users.find(value => value.startsWith(email + '::'));
+  assert(credential, 'metered-fixture-identity');
+  const lineId = credential.slice(email.length + 2);
+  const main = new DatabaseSync(join(scratch, 'main.db'), { readOnly: true });
+  try {
+    const telemetry = new DatabaseSync(join(scratch, 'telemetry.db'), { readOnly: true });
+    try {
+      const user = main.prepare('SELECT id FROM User WHERE email = ?').get(email);
+      const cursor = main.prepare('SELECT uploadTotal, downloadTotal, generation FROM TrafficCursor WHERE nodeId = ? AND credential = ?');
+      const quota = main.prepare('SELECT trafficUsedBytes FROM Subscription WHERE userId = ?');
+      const hourly = telemetry.prepare('SELECT coalesce(sum(upload), 0) AS upload, coalesce(sum(download), 0) AS download FROM TrafficHourlyMetric WHERE nodeId = ? AND userId = ? AND lineId = ?');
+      for (const query of [cursor, quota, hourly]) query.setReadBigInts(true);
+      const kernel = async () => {
+        const sample = (await stats.queryStats(Number(endpoint[1]))).find(item => item.userUuid === credential);
+        return [BigInt(sample?.uploadTotal ?? 0), BigInt(sample?.downloadTotal ?? 0)];
+      };
+      const baseline = await kernel();
+      const before = hourly.get(fixture.nodeId, user.id, lineId);
+      const used = quota.get(user.id).trafficUsedBytes;
+      return {
+        async verify(minimumPayload) {
+          const total = await kernel();
+          const upload = total[0] - baseline[0];
+          const download = total[1] - baseline[1];
+          assert(upload >= minimumPayload && download >= minimumPayload, 'kernel-counted-fixture-traffic');
+          for (let attempt = 0; attempt < 60; attempt++) {
+            const row = cursor.get(fixture.nodeId, credential);
+            const after = hourly.get(fixture.nodeId, user.id, lineId);
+            if (row?.generation > 0n && row.uploadTotal === total[0] && row.downloadTotal === total[1] &&
+              after.upload - before.upload === upload && after.download - before.download === download &&
+              quota.get(user.id).trafficUsedBytes - used === upload + download) return;
+            await delay(500);
+          }
+          throw new Error('kernel-cursor-hourly-quota-reconciliation');
+        },
+        close() { try { telemetry.close(); } finally { main.close(); } }
+      };
+    } catch (error) {
+      telemetry.close();
+      throw error;
+    }
+  } catch (error) {
+    main.close();
+    throw error;
+  }
+}
+
 async function traffic(base, scratch) {
   const fixture = JSON.parse(await readFile(join(scratch, 'fixture.json'), 'utf8'));
   const serverConfig = JSON.parse(await readFile(join(scratch, 'agent/config.json'), 'utf8'));
@@ -144,8 +197,11 @@ async function traffic(base, scratch) {
   udp.on('message', (data, sender) => udp.send(data, sender.port, sender.address));
   const path = join(scratch, 'client.json');
   let stage = 'loopback-fixtures';
-  let client, ended, tcpPort, udpPort, clientPort;
+  let client, ended, tcpPort, udpPort, clientPort, accounting;
   try {
+    stage = 'accounting-baseline';
+    accounting = await trafficAccounting(scratch, fixture, serverConfig);
+    stage = 'loopback-fixtures';
     tcpPort = await listen(http);
     udpPort = await udpBind(udp);
     clientPort = await port();
@@ -167,10 +223,13 @@ async function traffic(base, scratch) {
     assert(tcp, stage);
     stage = 'udp-echo';
     await verifyUdp(clientPort, udpPort, nonce);
-    console.log('[dev-e2e] 订阅客户端已通过真实 TCP HTTP 与 UDP 回显');
+    stage = 'physical-byte-accounting';
+    await accounting.verify(BigInt(nonce.length));
+    console.log('[dev-e2e] 订阅客户端已通过 TCP/UDP 回显及内核、游标、小时桶、配额对账');
   } catch {
     throw new Error(stage);
   } finally {
+    accounting?.close();
     if (client) {
       client.kill();
       if (!await Promise.race([ended.then(() => true), delay(4000, false, { ref: false })])) {

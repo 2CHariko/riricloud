@@ -4,6 +4,7 @@ import { getUpstreamUnavailableReason, isMeteredUpstreamEntry, type UpstreamAvai
 import { readUpstreamRelayConnection } from '../common/upstream-relay-connection';
 import { ConflictException, Injectable, Logger, NotFoundException, OnModuleDestroy, OnModuleInit, Optional, UnauthorizedException } from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { decodeTrafficSampleHeader, parseTrafficSample, type TrafficSample } from './traffic-sample';
 import { isIP } from 'node:net';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service';
@@ -121,6 +122,7 @@ type TrafficCursorDelegate = {
     credential: string;
     uploadTotal: bigint;
     downloadTotal: bigint;
+    generation?: bigint | null;
   }>>;
   upsert: (args: Record<string, unknown>) => Promise<unknown>;
 };
@@ -258,6 +260,7 @@ type RateMetricAggregate = {
 
 const TRAFFIC_HOURLY_BUCKET_MS = 60 * 60 * 1000;
 const TRAFFIC_HOURLY_FLUSH_INTERVAL_MS = 10_000;
+const HEARTBEAT_BACKLOG_LIMIT = 32;
 
 type TrafficHourlyBucketItem = {
   id: string;
@@ -286,7 +289,9 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
   private readonly configBuilds = new Map<string, Promise<ConfigSyncData>>();
   private configRevision = 0;
   private readonly mirrorSessions = new Map<string, MirrorSession>();
-  private readonly pendingHeartbeats = new Map<string, PendingHeartbeat>();
+  private readonly pendingHeartbeats = new Map<string, PendingHeartbeat[]>();
+  private readonly drainingHeartbeats = new Set<string>();
+  private heartbeatShuttingDown = false;
   private readonly heartbeatRetryTimers = new Map<string, NodeJS.Timeout>();
   private readonly versionConfirmations = new Map<string, VersionConfirmation>();
   private writeTail: Promise<void> = Promise.resolve();
@@ -619,65 +624,68 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
     return true;
   }
 
-  // 心跳处理：遥测更新 + 流量同事务入库扣减（S6 红线）；内核状态可选字段落列
   async handleHeartbeat(nodeId: string, data: HeartbeatData, mode: AgentTransportMode = 'WS'): Promise<void> {
-    if (data.onlineDevices !== undefined) await this.updateOnlineDeviceReports(nodeId, data.onlineDevices);
-    let deviceTrackingChanged = false;
-    if (data.capabilities !== undefined) {
-      const existing = await this.prisma.node.findUnique({ where: { id: nodeId }, select: { capabilitiesJson: true } });
-      const wasEnabled = this.parseCapabilities(existing?.capabilitiesJson).includes('device_tracking');
-      const isEnabled = data.capabilities.includes('device_tracking');
-      deviceTrackingChanged = wasEnabled !== isEnabled;
-    }
+    if (this.heartbeatShuttingDown) return;
     const splitRates = this.getSplitRates(data);
-    if (splitRates) {
-      // 心跳合并只影响落库状态，速率采样本身必须保留，避免聚合桶少算样本。
-      this.accumulateRateMetric(nodeId, new Date(), splitRates.uploadRate, splitRates.downloadRate);
-    }
+    if (splitRates) this.accumulateRateMetric(nodeId, new Date(), splitRates.uploadRate, splitRates.downloadRate);
+
+    // 在首个异步操作前入队。一个节点的积压样本不得跨内核代次互相覆盖。
     await new Promise<void>((resolve, reject) => {
-      const pending = this.pendingHeartbeats.get(nodeId);
-      if (pending) {
-        pending.data = data;
-        pending.mode = mode;
-        pending.waiters.push({ resolve, reject });
-        return;
+      const queue = this.pendingHeartbeats.get(nodeId) ?? [];
+      const last = queue.at(-1);
+      const incoming = parseTrafficSample(data.trafficSample);
+      if (incoming === null && data.trafficSnapshots.length) {
+        this.logger.warn(`traffic sample ignored: node=${nodeId} reason=invalid-metadata`);
+        data = { ...data, trafficSnapshots: [] };
       }
-      this.pendingHeartbeats.set(nodeId, { data, mode, waiters: [{ resolve, reject }], retryCount: 0 });
+      const previous = parseTrafficSample(last?.data.trafficSample);
+      const sameKernel = previous === undefined && incoming === undefined ||
+        previous && incoming && previous.generation === incoming.generation && previous.kernelInstanceId === incoming.kernelInstanceId;
+      if (last && (!last.data.trafficSnapshots.length || !data.trafficSnapshots.length || sameKernel)) {
+        // 仅合并遥测时保留待写流量，避免空报告或迟到样本吞掉较新的快照。
+        const keepTraffic = !data.trafficSnapshots.length || Boolean(
+          last.data.trafficSnapshots.length && previous && incoming && previous.sequence >= incoming.sequence
+        );
+        last.data = keepTraffic ? { ...data, trafficSnapshots: last.data.trafficSnapshots, trafficSample: last.data.trafficSample } : data;
+        last.mode = mode;
+        last.waiters.push({ resolve, reject });
+      } else {
+        if (queue.length >= HEARTBEAT_BACKLOG_LIMIT) {
+          reject(new Error('heartbeat backlog limit reached'));
+          return;
+        }
+        queue.push({ data, mode, waiters: [{ resolve, reject }], retryCount: 0 });
+        this.pendingHeartbeats.set(nodeId, queue);
+      }
       void this.drainHeartbeats(nodeId);
     });
-    if (deviceTrackingChanged) {
-      this.invalidateConfig(nodeId);
-      void this.pushConfig(nodeId);
-    }
   }
 
   private async drainHeartbeats(nodeId: string): Promise<void> {
-    while (true) {
-      const pending = this.pendingHeartbeats.get(nodeId);
-      if (!pending) return;
-      this.pendingHeartbeats.delete(nodeId);
-      try {
-        await this.enqueueAgentWrite('heartbeat', () => this.persistHeartbeat(nodeId, pending.data, pending.mode));
-        pending.waiters.forEach(({ resolve }) => resolve());
-      } catch (error) {
-        pending.waiters.forEach(({ reject }) => reject(error));
-        const latest = this.pendingHeartbeats.get(nodeId);
-        if (latest) {
-          latest.retryCount = pending.retryCount + 1;
-        } else {
-          this.pendingHeartbeats.set(nodeId, {
-            data: pending.data,
-            mode: pending.mode,
-            waiters: [],
-            retryCount: pending.retryCount + 1
-          });
+    if (this.heartbeatShuttingDown || this.drainingHeartbeats.has(nodeId) || this.heartbeatRetryTimers.has(nodeId)) return;
+    const queue = this.pendingHeartbeats.get(nodeId);
+    if (!queue) return;
+    this.drainingHeartbeats.add(nodeId);
+    try {
+      for (let pending = queue.shift(); pending; pending = queue.shift()) {
+        try {
+          const { data, mode } = pending;
+          await this.enqueueAgentWrite('heartbeat', () => this.persistHeartbeat(nodeId, data, mode));
+          pending.waiters.forEach(({ resolve }) => resolve());
+        } catch (error) {
+          pending.waiters.splice(0).forEach(({ reject }) => reject(error));
+          if (this.heartbeatShuttingDown) return;
+          pending.retryCount += 1;
+          queue.unshift(pending);
+          const delayMs = Math.min(30_000, AGENT_WRITE_RETRY_DELAY_MS * (2 ** Math.min(pending.retryCount, 7)));
+          this.scheduleHeartbeatRetry(nodeId, delayMs);
+          this.logger.warn(`heartbeat persistence failed: node=${nodeId} retryInMs=${delayMs} error=${error}`);
+          return;
         }
-        const retryCount = pending.retryCount + 1;
-        const delayMs = Math.min(30_000, AGENT_WRITE_RETRY_DELAY_MS * (2 ** Math.min(retryCount, 7)));
-        this.scheduleHeartbeatRetry(nodeId, delayMs);
-        this.logger.warn(`heartbeat persistence failed: node=${nodeId} retryInMs=${delayMs} error=${error}`);
-        return;
       }
+      this.pendingHeartbeats.delete(nodeId);
+    } finally {
+      this.drainingHeartbeats.delete(nodeId);
     }
   }
 
@@ -705,6 +713,12 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
   }
 
   private async persistHeartbeat(nodeId: string, data: HeartbeatData, mode: AgentTransportMode): Promise<void> {
+    if (data.onlineDevices !== undefined) await this.updateOnlineDeviceReports(nodeId, data.onlineDevices);
+    let deviceTrackingChanged = false;
+    if (data.capabilities !== undefined) {
+      const existing = await this.prisma.node.findUnique({ where: { id: nodeId }, select: { capabilitiesJson: true } });
+      deviceTrackingChanged = this.parseCapabilities(existing?.capabilitiesJson).includes('device_tracking') !== data.capabilities.includes('device_tracking');
+    }
     if (data.lastError && this.lineCredentials) data = { ...data, lastError: this.lineCredentials.sanitizeDiagnostic(nodeId, data.appliedConfigVersion ?? -1, data.lastError) };
     const heartbeatAt = new Date();
     await this.prisma.node.update({
@@ -736,9 +750,13 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
     await this.lineCredentials?.heartbeat(nodeId, data);
     if (trafficSnapshots.length) {
       const resolvedLine = await this.resolveActiveLineForNode(nodeId);
-      const outcome = await this.persistTrafficSnapshots(nodeId, trafficSnapshots, resolvedLine, heartbeatAt);
+      const outcome = await this.persistTrafficSnapshots(nodeId, trafficSnapshots, parseTrafficSample(data.trafficSample), resolvedLine, heartbeatAt);
       // 流量周期重置（重新发凭据）与超额熔断（吊销凭据）都需要立即重下发节点配置
       if (outcome.reset || outcome.exhausted) void this.pushConfigToAll();
+    }
+    if (deviceTrackingChanged) {
+      this.invalidateConfig(nodeId);
+      void this.pushConfig(nodeId);
     }
     this.reconcileUpgradeVersion(nodeId, data.agentVersion);
   }
@@ -831,6 +849,7 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
   private async persistTrafficSnapshots(
     nodeId: string,
     records: HeartbeatData['trafficSnapshots'],
+    sample: TrafficSample | null | undefined,
     line?: ResolvedTrafficLine | null,
     observedAt = new Date()
   ): Promise<{ reset: boolean; exhausted: boolean }> {
@@ -848,6 +867,25 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
       billedBytes: bigint;
     }> = [];
     await this.prisma.$transaction(async (tx) => {
+      const watermark = await tx.trafficSampleWatermark?.findUnique({ where: { nodeId } });
+      if (sample === null || !sample && watermark) {
+        this.logger.warn(`traffic sample ignored: node=${nodeId} reason=missing-or-invalid-metadata`);
+        return;
+      }
+      if (sample && watermark && (sample.generation < watermark.generation ||
+        sample.generation === watermark.generation && (
+          sample.kernelInstanceId !== watermark.kernelInstanceId || sample.sequence <= watermark.sequence
+        ))) {
+        // 重传同一序号属于正常幂等流程。
+        if (sample.generation !== watermark.generation ||
+          sample.kernelInstanceId !== watermark.kernelInstanceId || sample.sequence !== watermark.sequence) {
+          this.logger.warn(`traffic sample ignored: node=${nodeId} reason=stale-or-conflicting-sample generation=${sample.generation} sequence=${sample.sequence}`);
+        }
+        return;
+      }
+      if (sample) {
+        await tx.trafficSampleWatermark.upsert({ where: { nodeId }, create: { nodeId, ...sample }, update: sample });
+      }
       const snapshotsByCredential = new Map<string, { uploadTotal: bigint; downloadTotal: bigint }>();
       for (const record of records) {
         const current = snapshotsByCredential.get(record.userUuid);
@@ -913,15 +951,27 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
       if (!cursor) throw new Error('TrafficCursor delegate is unavailable');
       const cursors = await cursor.findMany({
         where: { nodeId, credential: { in: credentials } },
-        select: { credential: true, uploadTotal: true, downloadTotal: true }
+        select: { credential: true, uploadTotal: true, downloadTotal: true, generation: true }
       });
       const cursorByCredential = new Map(cursors.map((item) => [item.credential, item]));
 
       const totalsByUser = new Map<string, bigint>();
       const totalsByProxyKey = new Map<string, bigint>();
-      const cursorUpdates = new Map<string, { uploadTotal: bigint; downloadTotal: bigint }>();
+      const cursorUpdates = new Map<string, { uploadTotal: bigint; downloadTotal: bigint; generation: bigint | null }>();
       for (const [credential, current] of snapshotsByCredential) {
-        cursorUpdates.set(credential, current);
+        const previous = cursorByCredential.get(credential);
+        const generation = sample?.generation ?? null;
+        const bootstrap = Boolean(sample && previous && previous.generation == null);
+        const sameGeneration = previous && (previous.generation ?? null) === generation;
+        const previousUpload = sameGeneration ? previous.uploadTotal : 0n;
+        const previousDownload = sameGeneration ? previous.downloadTotal : 0n;
+        const uploadReset = current.uploadTotal < previousUpload;
+        const downloadReset = current.downloadTotal < previousDownload;
+        cursorUpdates.set(credential, {
+          generation,
+          uploadTotal: uploadReset ? previousUpload : current.uploadTotal,
+          downloadTotal: downloadReset ? previousDownload : current.downloadTotal
+        });
         const parsed = parsedByCredential.get(credential) ?? { rawCredential: credential, lineId: null };
         const proxyLineIdentity = credential.startsWith('pk_line_') ? parseProxyLineUsername(credential) : null;
         if (credential.startsWith('pk_line_') && (!proxyLineIdentity || linesById.get(proxyLineIdentity.lineId)?.entryNodeId !== nodeId)) {
@@ -930,17 +980,12 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
         }
         if (parsed.lineId && internalFingerprints.has(parsed.lineId + ':' + credentialFingerprint(parsed.rawCredential))) continue;
 
-        const previous = cursorByCredential.get(credential);
-        const previousUpload = previous?.uploadTotal ?? 0n;
-        const previousDownload = previous?.downloadTotal ?? 0n;
-        const uploadReset = current.uploadTotal < previousUpload;
-        const downloadReset = current.downloadTotal < previousDownload;
         if (uploadReset || downloadReset) {
           this.trafficCounterResetCount += 1;
-          this.logger.warn(`traffic counter reset detected: node=${nodeId} count=${this.trafficCounterResetCount}`);
+          this.logger.warn(`traffic counter decrease ignored: node=${nodeId} count=${this.trafficCounterResetCount} sequence=${sample?.sequence ?? 'legacy'}`);
         }
-        const upload = uploadReset ? current.uploadTotal : current.uploadTotal - previousUpload;
-        const download = downloadReset ? current.downloadTotal : current.downloadTotal - previousDownload;
+        const upload = bootstrap || uploadReset ? 0n : current.uploadTotal - previousUpload;
+        const download = bootstrap || downloadReset ? 0n : current.downloadTotal - previousDownload;
         // 先按订阅用户凭据（uuid/email）匹配，再回退到直连代理池凭据（pk_xxxx）
         const user = usersByCredential.get(parsed.rawCredential);
         const proxyKey = user ? undefined : proxyKeysByUsername.get(parsed.rawCredential);
@@ -1339,21 +1384,22 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
 
   private async batchUpsertTrafficCursors(    tx: unknown,
     nodeId: string,
-    updates: Map<string, { uploadTotal: bigint; downloadTotal: bigint }>
+    updates: Map<string, { uploadTotal: bigint; downloadTotal: bigint; generation: bigint | null }>
   ): Promise<void> {
     if (!updates.size) return;
     const rawClient = tx as { $executeRaw?: (query: Prisma.Sql) => Promise<number> };
     if (rawClient.$executeRaw) {
       const updatedAt = new Date();
       const values = [...updates.entries()].map(([credential, totals]) => Prisma.sql`(
-        ${randomUUID()}, ${nodeId}, ${credential}, ${totals.uploadTotal}, ${totals.downloadTotal}, ${updatedAt}
+        ${randomUUID()}, ${nodeId}, ${credential}, ${totals.uploadTotal}, ${totals.downloadTotal}, ${totals.generation}, ${updatedAt}
       )`);
       await rawClient.$executeRaw(Prisma.sql`
-        INSERT INTO "TrafficCursor" ("id", "nodeId", "credential", "uploadTotal", "downloadTotal", "updatedAt")
+        INSERT INTO "TrafficCursor" ("id", "nodeId", "credential", "uploadTotal", "downloadTotal", "generation", "updatedAt")
         VALUES ${Prisma.join(values, ', ')}
         ON CONFLICT ("nodeId", "credential") DO UPDATE SET
           "uploadTotal" = excluded."uploadTotal",
           "downloadTotal" = excluded."downloadTotal",
+          "generation" = excluded."generation",
           "updatedAt" = excluded."updatedAt"
       `);
       return;
@@ -1448,7 +1494,7 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
   }
 
   // HTTP 轮询适配器的单一业务入口：先处理回执，再返回配置差异与待执行任务。
-  async poll(token: string | undefined, data: AgentPollDto): Promise<AgentPollResponse> {
+  async poll(token: string | undefined, data: AgentPollDto, trafficSample?: string | string[]): Promise<AgentPollResponse> {
     const auth = await this.authenticate(token);
     if (!auth.ok) {
       throw new UnauthorizedException(auth.message);
@@ -1456,7 +1502,7 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
 
     // 同一节点切换到 HTTP 后，旧 WS 连接不得继续接收任务或覆盖通信模式。
     this.supersedeSocket(auth.nodeId);
-    await this.handleHeartbeat(auth.nodeId, data, 'HTTP');
+    await this.handleHeartbeat(auth.nodeId, { ...data, trafficSample: decodeTrafficSampleHeader(trafficSample) }, 'HTTP');
     if (data.logs && data.logs.length > 0) {
       await this.handleLogReport(auth.nodeId, { logs: data.logs });
     }
@@ -2979,6 +3025,7 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
   }
 
   async onModuleDestroy(): Promise<void> {
+    this.heartbeatShuttingDown = true;
     if (this.configPushTimer) clearTimeout(this.configPushTimer);
     if (this.singboxDiagnosticTimer) clearInterval(this.singboxDiagnosticTimer);
     this.configPushWaiters.splice(0).forEach((waiter) => waiter(0));
@@ -2990,6 +3037,11 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
     this.taskResults.clear();
     this.invalidateConfig();
     this.mirrorSessions.clear();
+    for (const queue of this.pendingHeartbeats.values()) {
+      for (const pending of queue.splice(0)) {
+        pending.waiters.forEach(({ resolve }) => resolve());
+      }
+    }
     this.pendingHeartbeats.clear();
     this.versionConfirmations.clear();
     for (const timer of this.heartbeatRetryTimers.values()) clearTimeout(timer);
@@ -3002,6 +3054,7 @@ export class AgentService implements OnModuleDestroy, OnModuleInit {
       clearTimeout(this.trafficHourlyFlushTimer);
       this.trafficHourlyFlushTimer = undefined;
     }
+    await this.writeTail;
     await Promise.allSettled([
       this.flushRateMetrics(),
       this.flushTrafficHourlyMetrics()

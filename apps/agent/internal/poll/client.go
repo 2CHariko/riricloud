@@ -238,16 +238,15 @@ func (c *Client) pollOnce(ctx context.Context) error {
 	}
 	sample := telemetry.Collect()
 	var kernel singbox.Status
-	var statsAddr string
 	var supportsClash bool
 	if c.singboxMgr != nil {
 		kernel = c.singboxMgr.Status()
-		statsAddr = c.singboxMgr.StatsAddress()
 		supportsClash = c.singboxMgr.SupportsClashAPI()
 	}
 	var trafficSnapshots []trafficstats.Record
-	if c.traffic != nil && statsAddr != "" {
-		trafficSnapshots, err = c.traffic.Collect(ctx, statsAddr)
+	var trafficSample *singbox.TrafficSample
+	if c.traffic != nil && c.singboxMgr != nil {
+		trafficSnapshots, trafficSample, err = c.singboxMgr.CollectTraffic(ctx, c.traffic.Collect)
 		if err != nil {
 			now := time.Now()
 			if now.Sub(c.lastTrafficErrAt) >= time.Minute {
@@ -322,6 +321,9 @@ func (c *Client) pollOnce(ctx context.Context) error {
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Agent-Token", c.token)
+	if trafficSample != nil {
+		req.Header.Set(singbox.TrafficSampleHeader, trafficSample.HeaderValue())
+	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		requeueLogs()

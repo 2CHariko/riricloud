@@ -1,9 +1,10 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PrismaClient } from '@prisma/client';
 import { PrismaClient as TelemetryPrismaClient } from '@prisma/telemetry-client';
 import { AgentService } from './agent-gateway.service';
+import { decodeTrafficSampleHeader } from './traffic-sample';
 
 describe('AgentService SQLite traffic accounting', () => {
   jest.setTimeout(120_000);
@@ -198,6 +199,10 @@ describe('AgentService SQLite traffic accounting', () => {
     for (const statement of statements) {
       await prisma.$executeRawUnsafe(statement);
     }
+    const migration = await readFile(join(__dirname, '../../prisma/migrations/20261212000000_traffic_sample_watermark/migration.sql'), 'utf8');
+    for (const statement of migration.split(';').map((part) => part.trim()).filter(Boolean)) {
+      await prisma.$executeRawUnsafe(statement);
+    }
     await telemetryPrisma.$executeRawUnsafe(`
       CREATE TABLE "TrafficHourlyMetric" (
         "id" TEXT NOT NULL PRIMARY KEY,
@@ -277,12 +282,67 @@ describe('AgentService SQLite traffic accounting', () => {
     expect(metrics[0].billedBytes).toBe(firstUpload + firstDownload + 12n + 200n);
   });
 
+  it('旧版累计快照乱序 100 → 90 → 110 时物理流量与配额只计 110 字节', async () => {
+    await prisma.user.create({
+      data: { id: 'late-user', email: 'late@example.com', passwordHash: 'hash', uuid: 'late-user', trafficLimitBytes: 1000n }
+    });
+    for (const uploadTotal of ['100', '90', '110']) {
+      await service.handleHeartbeat('node-1', {
+        protocolVersion: 2, cpuUsage: 0, memoryUsage: 0, bandwidthRate: 0,
+        trafficSnapshots: [{ userUuid: 'late-user', uploadTotal, downloadTotal: '0' }]
+      });
+    }
+    await service.flushTrafficHourlyMetrics();
+    expect((await prisma.user.findUniqueOrThrow({ where: { id: 'late-user' } })).trafficUsedBytes).toBe(110n);
+    expect((await telemetryPrisma.trafficHourlyMetric.findFirstOrThrow({ where: { userId: 'late-user' } })).upload).toBe(110n);
+  });
+
+  it('升级建立基线，重启确认新代，旧代与跨传输重放不能倒退账务水位', async () => {
+    await prisma.node.create({ data: { id: 'marked', name: 'marked', serverHost: '127.0.0.1', agentToken: 'marked' } });
+    await prisma.user.create({
+      data: { id: 'marked-user', email: 'marked@example.com', passwordHash: 'hash', uuid: 'marked-user', trafficLimitBytes: 10000n }
+    });
+    const report = (uploadTotal: string, downloadTotal: string, trafficSample?: unknown, transport: 'WS' | 'HTTP' = 'WS', agent = service) =>
+      agent.handleHeartbeat('marked', {
+        protocolVersion: 2, cpuUsage: 0, memoryUsage: 0, bandwidthRate: 0, trafficSample,
+        trafficSnapshots: [{ userUuid: 'marked-user', uploadTotal, downloadTotal }]
+      }, transport);
+    const sample = (generation: string, sequence: string, kernelInstanceId: string) => ({ generation, sequence, kernelInstanceId });
+    await report('100', '10');
+    await report('90', '3', sample('1', '1', 'FIRST'));
+    await report('110', '5', decodeTrafficSampleHeader('1.3.FIRST'), 'HTTP');
+    await report('100', '4', sample('1', '2', 'FIRST'));
+    await report('999', '999', decodeTrafficSampleHeader('1.3.FIRST'), 'HTTP');
+    await report('105', '8', sample('1', '4', 'FIRST'));
+    await report('5', '15', sample('2', '1', 'SECOND')); // 新代次首值一低一高。
+    await report('999', '999', sample('1', '99', 'FIRST'));
+    await service.flushTrafficHourlyMetrics();
+    const recovered = new AgentService(prisma as never, undefined, undefined, telemetryPrisma as never);
+    try {
+      await report('999', '999', undefined, 'WS', recovered);
+      await report('999', '999', decodeTrafficSampleHeader('invalid'), 'HTTP', recovered);
+      await report('999', '999', sample('2', '7', 'OTHER'), 'WS', recovered);
+      await report('8', '16', decodeTrafficSampleHeader('2.2.SECOND'), 'HTTP', recovered);
+      await recovered.flushTrafficHourlyMetrics();
+      expect(await prisma.trafficSampleWatermark.findUniqueOrThrow({ where: { nodeId: 'marked' } })).toMatchObject({
+        generation: 2n, sequence: 2n, kernelInstanceId: 'SECOND'
+      });
+      expect((await prisma.user.findUniqueOrThrow({ where: { id: 'marked-user' } })).trafficUsedBytes).toBe(159n);
+      expect(await telemetryPrisma.trafficHourlyMetric.findFirstOrThrow({ where: { nodeId: 'marked' } })).toMatchObject({
+        upload: 128n, download: 31n, billedBytes: 159n
+      });
+    } finally {
+      await recovered.onModuleDestroy();
+    }
+  });
+
   it('账务事务失败时 TrafficHourlyMetric、配额和游标全部回滚', async () => {
     await expect(service.handleHeartbeat('node-1', {
       protocolVersion: 2,
       cpuUsage: 1,
       memoryUsage: 2,
       bandwidthRate: 3,
+      trafficSample: { generation: '1', sequence: '1', kernelInstanceId: 'ROLLBACK' },
       trafficSnapshots: [{ userUuid: 'rollback-credential', uploadTotal: '10', downloadTotal: '20' }]
     })).rejects.toThrow('forced traffic cursor failure');
 
@@ -293,7 +353,37 @@ describe('AgentService SQLite traffic accounting', () => {
 
     expect(user.trafficUsedBytes).toBe(0n);
     expect(cursor).toBeNull();
+    expect(await prisma.trafficSampleWatermark.findUnique({ where: { nodeId: 'node-1' } })).toBeNull();
     expect(metrics).toHaveLength(0);
     await service.onModuleDestroy();
+  });
+
+  it('积压时空心跳保留较新快照，跨代次的快照分别结算', async () => {
+    await prisma.node.create({ data: { id: 'queued', name: 'queued', serverHost: '127.0.0.1', agentToken: 'queued' } });
+    await prisma.user.create({
+      data: { id: 'queued-user', email: 'queued@example.com', passwordHash: 'hash', uuid: 'queued-user', trafficLimitBytes: 10000n }
+    });
+    const agent = new AgentService(prisma as never, undefined, undefined, telemetryPrisma as never);
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => { release = resolve; });
+    const internals = agent as unknown as { enqueueAgentWrite: (label: string, write: () => Promise<void>) => Promise<void> };
+    const hold = internals.enqueueAgentWrite('fixture-barrier', () => barrier);
+    const report = (generation: string, sequence: string, uploadTotal?: string) => agent.handleHeartbeat('queued', {
+      protocolVersion: 2, cpuUsage: 0, memoryUsage: 0, bandwidthRate: 0,
+      trafficSample: uploadTotal ? { generation, sequence, kernelInstanceId: generation === '1' ? 'FIRST' : 'SECOND' } : undefined,
+      trafficSnapshots: uploadTotal ? [{ userUuid: 'queued-user', uploadTotal, downloadTotal: '0' }] : []
+    });
+    try {
+      const writes = [report('1', '1', '100'), report('1', '4', '130'), report('1', '2', '110'), report('', ''), report('2', '1', '5')];
+      release();
+      await hold;
+      await Promise.all(writes);
+      await agent.flushTrafficHourlyMetrics();
+      expect((await prisma.user.findUniqueOrThrow({ where: { id: 'queued-user' } })).trafficUsedBytes).toBe(135n);
+      expect((await telemetryPrisma.trafficHourlyMetric.findFirstOrThrow({ where: { nodeId: 'queued' } })).upload).toBe(135n);
+    } finally {
+      release();
+      await agent.onModuleDestroy();
+    }
   });
 });

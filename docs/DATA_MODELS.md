@@ -942,9 +942,9 @@ model HelpArticle {
 
 `User.trafficLimitBytes`、`trafficUsedBytes`、`expireAt`、`subscriptionToken` 暂时保留为兼容镜像。订阅模块存在时以 `Subscription` 为准，每次订购、升配、管理员修改或 Token 重置在同一事务中同步镜像；旧迁移/旧测试缺少订阅表时沿用原 User 配额路径。
 
-用户流量由在线 Agent 从 Sing-box `experimental.v2ray_api` 使用 `QueryStats(reset=false)` 上报累计值。Master 以 `nodeId + credential` 查询 `TrafficCursor` 计算增量：首次出现计入当前值，累计值上升只计入差额，累计值下降视为内核重启/计数器重置并计入当前值，同时记录告警，累计值相等则不生成流水。Master 解析节点线路时优先选择 ACTIVE 入口线路；节点没有入口线路时，回退到其作为 ACTIVE `RELAY + BLIND_FORWARD` 出口的承载线路。普通用户流水的 `upload/download` 保留物理字节，配额扣减按归属线路的 `trafficRate` 计算 `billedBytes`；没有归属线路时倍率按 `1.0` 处理。协议代理/异构桥接使用按源线路和版本隔离、AES-GCM 加密保存的随机中继凭据。上报身份只有同时匹配实际落地节点、入站线路和已登记哈希时才只更新游标，不创建 `TrafficLog`、不重复扣减普通用户或订阅配额；名称前缀本身不能免计费。Master/Mihomo 专用订阅拨测使用指定用户的真实身份并正常计量。未知普通凭证同样只更新游标，不计费；用户之后恢复时只计算新增流量。订阅存在时，`Subscription.trafficUsedBytes` 是计费与资格判断的真实来源，`User.trafficUsedBytes` 仅作为兼容镜像；未绑定订阅的旧用户继续使用 User 字段。
+用户流量由在线 Agent 从 Sing-box `experimental.v2ray_api` 使用 `QueryStats(reset=false)` 上报累计值。Master 以 `nodeId + credential` 查询 `TrafficCursor` 计算增量：新凭证首次出现计入当前值，同代次按方向只计超过水位的差值。确认新内核代次后，按该代次首次累计值建立游标并入账。旧游标首个带代次快照仅建立基线。Master 解析节点线路时优先选择 ACTIVE 入口线路；节点没有入口线路时，回退到其作为 ACTIVE `RELAY + BLIND_FORWARD` 出口的承载线路。普通用户流水的 `upload/download` 保留物理字节，配额扣减按归属线路的 `trafficRate` 计算 `billedBytes`；没有归属线路时倍率按 `1.0` 处理。协议代理/异构桥接使用按源线路和版本隔离、AES-GCM 加密保存的随机中继凭据。上报身份只有同时匹配实际落地节点、入站线路和已登记哈希时才只更新游标，不创建 `TrafficLog`、不重复扣减普通用户或订阅配额；名称前缀本身不能免计费。Master/Mihomo 专用订阅拨测使用指定用户的真实身份并正常计量。未知普通凭证同样只更新游标，不计费；用户之后恢复时只计算新增流量。订阅存在时，`Subscription.trafficUsedBytes` 是计费与资格判断的真实来源，`User.trafficUsedBytes` 仅作为兼容镜像；未绑定订阅的旧用户继续使用 User 字段。
 
-每次账务事务同时提交 `TrafficLog`、`TrafficCursor`、`Subscription.trafficUsedBytes` 和 `User.trafficUsedBytes`。同一节点积压的心跳允许合并为最新快照，用户与订阅配额按批次聚合更新，因而重试和中间样本丢失不会重复计费或丢失累计差额。节点实时遥测与速率聚合独立落库，历史速率桶由低频巡检按保留周期清理，不在每个心跳事务内执行删除。
+`TrafficSampleWatermark` 以 `nodeId` 为主键，保存最近成功入账的 `generation`、`kernelInstanceId` 与 `sequence`。`TrafficCursor.generation` 可空，迁移保留已有累计值。节点水位、凭证游标、用户和订阅用量及代理 Key 的增量同事务提交。事务成功后写入独立观测库的小时聚合。同代次快照可按序号合并，跨代次待写快照分别处理。节点实时遥测与速率聚合独立落库，历史速率桶由低频巡检按保留周期清理，不在每个心跳事务内执行删除。
 
 `UserLineGrant` 是管理员维护的用户级线路授权关系。绑定/更新订阅接口接收完整 `extraLineIds` 列表，空数组表示清空；授权跨续费、升配、过期和重新购买保留，删除用户订阅时也不清除。订阅线路是套餐匹配线路与额外授权线路的并集；额外线路仍要求 `status=ACTIVE` 且入口、出口节点在线，全局 `publicLinesEnabled=false` 仍会关闭全部线路输出。
 
