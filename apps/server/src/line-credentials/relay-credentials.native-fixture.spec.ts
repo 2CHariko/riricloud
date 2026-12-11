@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { KernelExecutionError, ManagedKernelProcess } from '../client-kernels/kernel-process';
 import { KernelReadiness } from '../probe/executors/kernel-readiness';
 import { reserveLoopbackPort } from '../probe/executors/proxy-http';
-import { assertReleased, RelayNativeFixture, type NativeRelayProtocol } from './relay-credentials.native-fixture';
+import { assertReleased, RelayNativeFixture, reserveRelayFixturePort, type NativeRelayProtocol } from './relay-credentials.native-fixture';
 
 type Port = { number: number; udp: boolean };
 type FixtureInternals = {
@@ -20,6 +20,8 @@ type FixtureInternals = {
   validate: (engine: string, content: string) => Promise<void>;
   startServer: () => Promise<void>;
   withClient: (candidate: RelayNativeFixture['current'], run: (ports: Port[]) => Promise<void>) => Promise<void>;
+  exchange: (port: number) => Promise<{ status: 'HTTP_204' | 'DIAL_FAILED'; requests: number }>;
+  requests: Map<string, number>;
 };
 type KernelConfig = {
   inbounds?: Array<{ type: string; tag: string; listen_port: number }>;
@@ -159,6 +161,23 @@ describe('relay native fixture startup barrier', () => {
     expect(run).toHaveBeenCalledTimes(1);
     expect(managed.stop).toHaveBeenCalled();
   });
+
+  it('checks registered Naive credentials after rejection with a fresh client', async () => {
+    await setup('NAIVE');
+    jest.spyOn(KernelReadiness.prototype, 'ready').mockResolvedValue(true);
+    let rejectedClient: ManagedKernelProcess | undefined;
+    let exchanges = 0;
+    jest.spyOn(internals, 'exchange').mockImplementation(async () => {
+      exchanges += 1;
+      if (exchanges === 3) rejectedClient = managed;
+      if (managed === rejectedClient) return { status: 'DIAL_FAILED', requests: 0 };
+      internals.requests.set(String(exchanges), 1);
+      return { status: 'HTTP_204', requests: 1 };
+    });
+    await fixture.assertCandidate(fixture.current, false);
+    expect(rejectedClient?.stop).toHaveBeenCalledTimes(1);
+    expect(exchanges).toBe(4);
+  });
 });
 
 describe('relay native fixture listener cleanup', () => {
@@ -188,6 +207,16 @@ describe('relay native fixture listener cleanup', () => {
     const port = await reserveLoopbackPort();
     await expect(assertReleased({ number: port, udp: false })).resolves.toBeUndefined();
     await expect(assertReleased({ number: port, udp: true })).resolves.toBeUndefined();
+  });
+  it('reserves Linux relay listeners outside the automatic source port range', async () => {
+    Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+    const read = jest.spyOn(fileSystem, 'readFile').mockResolvedValue('12000 60999\n');
+    const tcp = await reserveRelayFixturePort(false);
+    const udp = await reserveRelayFixturePort(true, [tcp]);
+    expect(read).toHaveBeenCalledWith('/proc/sys/net/ipv4/ip_local_port_range', 'utf8');
+    expect(tcp.number).toBeGreaterThan(60999);
+    expect(udp.number).toBeGreaterThan(60999);
+    expect(udp.number).not.toBe(tcp.number);
   });
   it('still rejects a real live TCP listener', async () => {
     const server = createServer(socket => socket.destroy());

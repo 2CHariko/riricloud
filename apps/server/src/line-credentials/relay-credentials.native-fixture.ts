@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { randomBytes, randomInt, randomUUID } from 'node:crypto';
 import { createSocket } from 'node:dgram';
 import { access, readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
@@ -57,10 +57,28 @@ async function freePort(udp: boolean): Promise<Port> {
     });
   });
 }
-async function freeTcpPort(excluded: Port[]): Promise<Port> {
+export async function reserveRelayFixturePort(udp: boolean, excluded: Port[] = []): Promise<Port> {
+  if (process.platform === 'linux') {
+    // 端口在内核启动前暂时不占用，避免被同一夹具的拨出连接分配为临时源端口。
+    const [first, last] = (await readFile('/proc/sys/net/ipv4/ip_local_port_range', 'utf8')).trim().split(/\s+/).map(Number);
+    if (!Number.isInteger(first) || !Number.isInteger(last) || first < 1 || last < first || last > 65535) {
+      throw new Error('NATIVE_EPHEMERAL_PORT_RANGE_INVALID');
+    }
+    const minPort = 12000;
+    const lowerCount = Math.max(0, first - minPort);
+    const upperStart = Math.max(minPort, last + 1);
+    const available = lowerCount + 65536 - upperStart;
+    for (let attempt = 0; available > 0 && attempt < 64; attempt++) {
+      const offset = randomInt(available);
+      const number = offset < lowerCount ? minPort + offset : upperStart + offset - lowerCount;
+      const port = { number, udp };
+      if (!excluded.some(existing => existing.number === number) && await bindPort(port)) return port;
+    }
+    throw new Error('NATIVE_LISTENER_PORT_UNAVAILABLE');
+  }
   let port: Port;
-  do { port = await freePort(false); }
-  while (excluded.some(existing => !existing.udp && existing.number === port.number));
+  do { port = await freePort(udp); }
+  while (excluded.some(existing => existing.number === port.number));
   return port;
 }
 async function onlyTcpTimeWait(port: number): Promise<boolean> {
@@ -78,7 +96,7 @@ export async function assertReleased(port: Port): Promise<void> {
     if (!port.udp && process.platform === 'linux' && await onlyTcpTimeWait(port.number)) return;
     await sleep(50);
   }
-  throw new Error('NATIVE_LISTENER_NOT_RELEASED');
+  throw new Error(`NATIVE_LISTENER_NOT_RELEASED (${port.udp ? 'UDP' : 'TCP'} ${port.number})`);
 }
 async function stopKernel(child: ManagedKernelProcess, ports: Port[]): Promise<void> {
   // 同时核验子进程关闭、含秘密的临时目录移除与监听释放；Linux TCP 额外区分 TIME_WAIT。
@@ -138,9 +156,8 @@ export class RelayNativeFixture {
         this.targetPort = (this.target.address() as { port: number }).port; resolve();
       });
     });
-    this.ports = [await freePort(this.udp)];
-    // 连续释放随机端口后，OS 可能再次给出同一个端口。
-    do { this.ports[1] = await freePort(this.udp); } while (this.ports[0].number === this.ports[1].number);
+    this.ports = [await reserveRelayFixturePort(this.udp)];
+    this.ports.push(await reserveRelayFixturePort(this.udp, this.ports));
     await this.startServer();
   }
   private async startServer(): Promise<void> {
@@ -158,7 +175,7 @@ export class RelayNativeFixture {
     const readiness = new KernelReadiness();
     try {
       await readiness.listen();
-      const readinessPort = await freeTcpPort(this.ports);
+      const readinessPort = await reserveRelayFixturePort(false, this.ports);
       const content = JSON.stringify({
         log: { disabled: true },
         inbounds: [...inbounds, { type: 'mixed', tag: 'kernel-readiness', listen: LOOPBACK, listen_port: readinessPort.number }],
@@ -203,12 +220,12 @@ export class RelayNativeFixture {
   private async withClient(candidate: InboundUserCredential, run: (ports: Port[]) => Promise<void>, rawUsername = false, identityLineId?: string): Promise<void> {
     const connections = [this.connection(this.current, 0), this.connection(this.other, 1), this.connection(candidate, 0, rawUsername, identityLineId)];
     const ports: Port[] = [];
-    while (ports.length < connections.length) ports.push(await freeTcpPort([...ports, ...this.ports]));
+    while (ports.length < connections.length) ports.push(await reserveRelayFixturePort(false, [...ports, ...this.ports]));
     const naive = this.protocol === 'NAIVE';
     const readiness = new KernelReadiness();
     try {
       await readiness.listen();
-      const readinessPort = await freeTcpPort([...ports, ...this.ports]);
+      const readinessPort = await reserveRelayFixturePort(false, [...ports, ...this.ports]);
       const content = JSON.stringify(naive ? {
         log: { disabled: true },
         inbounds: [
@@ -256,17 +273,23 @@ export class RelayNativeFixture {
   }
   async assertCandidate(candidate: InboundUserCredential, accepted: boolean, rawUsername = false, identityLineId?: string): Promise<void> {
     const before = [...this.requests.values()].reduce((sum, count) => sum + count, 0);
+    const isolatePostCheck = this.protocol === 'NAIVE' && !accepted;
+    const checkRegistered = async (port: Port) => {
+      expect(await this.exchange(port.number)).toEqual({ status: 'HTTP_204', requests: 1 });
+    };
     await this.withClient(candidate, async ports => {
-      expect(await this.exchange(ports[0].number)).toEqual({ status: 'HTTP_204', requests: 1 });
-      expect(await this.exchange(ports[1].number)).toEqual({ status: 'HTTP_204', requests: 1 });
+      await checkRegistered(ports[0]);
+      await checkRegistered(ports[1]);
       const result = await this.exchange(ports[2].number);
       if (accepted) expect(result).toEqual({ status: 'HTTP_204', requests: 1 });
       else {
         expect(['DIAL_FAILED', 'NETWORK_TIMEOUT'].includes(result.status)).toBe(true);
         expect(result.requests).toBe(0);
       }
-      expect(await this.exchange(ports[0].number)).toEqual({ status: 'HTTP_204', requests: 1 });
+      if (!isolatePostCheck) await checkRegistered(ports[0]);
     }, rawUsername, identityLineId);
+    // 失败的 HTTP/2 鉴权尝试与正控使用独立 Cronet 客户端，正控仍访问同一落地服务。
+    if (isolatePostCheck) await this.withClient(this.current, ports => checkRegistered(ports[0]));
     // 等客户端完全停止后再核对总量，错误身份超时后的迟到请求也不能漏算。
     const after = [...this.requests.values()].reduce((sum, count) => sum + count, 0);
     expect(after - before).toBe(accepted ? 4 : 3);
