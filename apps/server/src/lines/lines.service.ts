@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from 'node:util';
 import { assertEgressNotLoop, assertEgressOverride, canConfigureEgress, readEgressProxy, safeEgressProxy, saveEgressProxy, type EgressProxyInput } from '../common/line-egress';
 import { getUpstreamUnavailableReason, readUpstreamConnection, isMeteredUpstreamEntry } from '../common/upstream-availability';
 import type { SubLine } from '../subscription/builders';
@@ -162,12 +163,16 @@ export class LinesService {
       orderBy: [{ sortOrder: 'asc' }, { createdAt: 'asc' }]
     });
     const filtered = query.tag ? rows.filter((line) => this.parseTags(line.tagsJson).includes(query.tag!.trim())) : rows;
-    const data = filtered.slice((page - 1) * pageSize, page * pageSize).map((line) => this.toView(line));
+    const pageRows = filtered.slice((page - 1) * pageSize, page * pageSize);
+    const issues = await this.lineCredentials?.maintenance(pageRows.map(line => line.id));
+    const data = pageRows.map(line => ({ ...this.toView(line), maintenance: issues?.get(line.id) ?? [] }));
     return { data, total: filtered.length, page, pageSize };
   }
 
   async detail(id: string) {
-    return { line: this.toView(await this.findRaw(id)) };
+    const line = await this.findRaw(id);
+    const issues = await this.lineCredentials?.maintenance([id]);
+    return { line: { ...this.toView(line), maintenance: issues?.get(id) ?? [] } };
   }
 
   async create(dto: CreateLineDto) {
@@ -181,14 +186,40 @@ export class LinesService {
   }
 
   async update(id: string, dto: UpdateLineDto) {
-    await this.lineCredentials?.assertEditable(id, ['type', 'relayMode', 'entryNodeId', 'landingNodeId', 'targetLineId', 'tag'].some(key => Object.hasOwn(dto, key)));
     const current = await this.findRaw(id);
+    // 只写展示字段，不重新加密、重置测速或触发节点配置下发。
+    if (this.lineCredentials && Object.entries(dto).every(([key, value]) =>
+      value === undefined || ['name', 'tags', 'sortOrder'].includes(key))) {
+      const name = dto.name?.trim();
+      if (dto.name !== undefined && !name) throw new BadRequestException('线路名称不能为空');
+      const tagsJson = dto.tags ? JSON.stringify(dto.tags.map(tag => tag.trim()).filter(Boolean)) : undefined;
+      const line = await this.prisma.line.update({ where: { id }, data: { name, tagsJson, sortOrder: dto.sortOrder }, include: lineInclude });
+      return { line: this.toView(line) };
+    }
     const prepared = await this.prepare(dto, current);
     const changed = certificateBindingChanged(current, prepared as BindingLine);
     const data = { ...prepared as Prisma.LineUncheckedUpdateInput, lastProbeJson: null, lastLatencyMs: null, lastTestedAt: null, lastTestStatus: null, lastTestMessage: null };
     const line = this.certificateBindings || this.lineCredentials ? await this.prisma.$transaction(async tx => {
-      await this.lineCredentials?.assertEditable(id, ['type', 'relayMode', 'entryNodeId', 'landingNodeId', 'targetLineId', 'tag'].some(key => Object.hasOwn(dto, key)), tx);
       if (prepared.certificateId !== current.certificateId || prepared.status === 'ACTIVE' && (current.status !== 'ACTIVE' || changed)) await this.certificateBindings?.assertLine(prepared as BindingLine, tx);
+      if (this.lineCredentials) {
+        const latest = await tx.line.findUniqueOrThrow({ where: { id } });
+        if (latest.updatedAt.getTime() !== current.updatedAt.getTime()) throw new ConflictException('LINE_EDIT_STALE');
+        const topology = ['type', 'relayMode', 'entryNodeId', 'landingNodeId', 'targetLineId', 'tag'];
+        const presentation = ['name', 'sortOrder', 'tagsJson'];
+        const changes = Object.entries(prepared).filter(([key, value]) => {
+          if (value === undefined || presentation.includes(key)) return false;
+          // 密文可能使用新的随机数，按解密后的结构比较，避免无意义的维护冲突。
+          if (key === 'paramsJson' && typeof value === 'string') {
+            return !isDeepStrictEqual(revealInboundSecrets(this.parseObject(value)), revealInboundSecrets(this.parseObject(latest.paramsJson)));
+          }
+          return value !== latest[key as keyof typeof latest];
+        });
+        const updated = await tx.line.update({ where: { id }, data, include: lineInclude });
+        if (changes.length) {
+          await this.lineCredentials.assertEditable(id, changes.some(([key]) => topology.includes(key)), tx, true);
+        }
+        return updated;
+      }
       return tx.line.update({ where: { id }, data, include: lineInclude });
     }) : await this.prisma.line.update({ where: { id }, data, include: lineInclude });
     void this.agentGateway.pushConfigToAll();

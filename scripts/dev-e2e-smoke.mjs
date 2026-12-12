@@ -53,6 +53,7 @@ async function prepare(base, scratch) {
   const lines = await (await request(base, '/admin/lines?page=1&pageSize=100', { cookie: admin, label: 'demo-lines' })).json();
   // 演示线路默认监听所有网卡；隔离验收只让回环测试线路上线。
   for (const line of lines.data) {
+    assert(Array.isArray(line.maintenance), 'admin-line-maintenance-summary');
     await request(base, '/admin/lines/' + line.id, { method: 'PATCH', cookie: admin, body: { status: 'DISABLED' }, label: 'disable-seed-line' });
   }
   const entryPort = await port({ udp: true });
