@@ -3,6 +3,15 @@ import i18n from './config';
 
 // 服务端高频中文业务提示到 i18n 词条的映射表
 const SERVER_MESSAGE_KEY_MAP: Record<string, string> = {
+  LINE_EDIT_STALE: 'admin:lineCredentials.errors.stale',
+  LINE_CREDENTIAL_MAINTENANCE_IN_PROGRESS: 'admin:lineCredentials.errors.maintenanceInProgress',
+  LINE_CREDENTIAL_MAINTENANCE_FAILED: 'admin:lineCredentials.errors.maintenanceFailed',
+  LINE_CREDENTIAL_TARGET_UNAVAILABLE: 'admin:lineCredentials.errors.targetUnavailable',
+  LINE_CREDENTIAL_CONFIG_OVERRIDE: 'admin:lineCredentials.errors.configOverride',
+  LINE_CREDENTIAL_UNSUPPORTED: 'admin:lineCredentials.errors.unsupported',
+  LINE_CREDENTIAL_SHARED_TARGET_UNSUPPORTED: 'admin:lineCredentials.errors.sharedTargetUnsupported',
+  LINE_CREDENTIAL_PUBLIC_TLS_REQUIRED: 'admin:lineCredentials.errors.publicTlsRequired',
+  LINE_CREDENTIAL_CONFIGURATION_INVALID: 'admin:lineCredentials.errors.configurationInvalid',
   '请求过于频繁，请稍后再试': 'errors:network.rateLimit',
   '请完成人机验证': 'errors:business.captchaRequired',
   '人机验证未通过': 'errors:business.captchaFailed',

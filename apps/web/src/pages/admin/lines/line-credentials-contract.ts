@@ -18,6 +18,7 @@ export const credentialErrorKeys = {
   LINE_CREDENTIAL_CONFIGURATION_INVALID: 'configurationInvalid',
   LINE_CREDENTIAL_UNAVAILABLE: 'credentialUnavailable',
   LINE_CREDENTIAL_MAINTENANCE_IN_PROGRESS: 'maintenanceInProgress',
+  LINE_CREDENTIAL_MAINTENANCE_FAILED: 'maintenanceFailed',
   LINE_CREDENTIAL_INVALID_RESPONSE: 'invalidResponse',
   AGENT_REJECTED: 'agentRejected',
   STAGE_TIMEOUT: 'stageTimeout',

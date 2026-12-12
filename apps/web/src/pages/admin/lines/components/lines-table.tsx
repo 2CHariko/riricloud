@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { HelpCircle, Zap } from 'lucide-react';
+import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card, CardContent } from '@/components/ui/card';
 import { Checkbox } from '@/components/ui/checkbox';
@@ -10,7 +11,7 @@ import { FlagText } from '@/components/shared/flag-text';
 import { ProbeMeasurementChip } from '@/components/shared/probe-result';
 import { cn } from '@/lib/utils';
 import { formatSpeedLimit, getSpeedTierBadgeClass, type SpeedTier } from '@/lib/speed-tier';
-import type { LineStatus } from '@/lib/api';
+import type { LineMaintenance, LineStatus } from '@/lib/api';
 import type { AdminLine } from '../use-lines';
 import { LineTopology } from './line-topology';
 import { LineRowActions, type LineRowActionsProps } from './line-row-actions';
@@ -24,10 +25,11 @@ interface Props {
   onToggleSelected: (id: string, checked: boolean) => void;
   onStatusChange: (id: string, status: LineStatus) => void;
   onSpeedtest: (line: AdminLine) => void;
+  onMaintenance: (issue: LineMaintenance) => void;
   actions: Omit<LineRowActionsProps, 'line' | 'first' | 'last'>;
 }
 
-export function LinesTable({ lines, selected, unitConversion, speedLimitColorTiers, onToggleAll, onToggleSelected, onStatusChange, onSpeedtest, actions }: Props) {
+export function LinesTable({ lines, selected, unitConversion, speedLimitColorTiers, onToggleAll, onToggleSelected, onStatusChange, onSpeedtest, onMaintenance, actions }: Props) {
   const { t } = useTranslation(['admin', 'common']);
   const allSelected = lines.length > 0 && lines.every(line => selected.has(line.id));
   return (
@@ -101,6 +103,15 @@ export function LinesTable({ lines, selected, unitConversion, speedLimitColorTie
                         <span className="font-medium text-sm text-foreground">
                           <FlagText text={line.name} />
                         </span>
+                        {line.maintenance?.map(issue => (
+                          <Button key={issue.id} type="button" variant="outline" size="sm"
+                            className={cn('h-6 min-w-0 max-w-full px-2 text-xs', issue.stage === 'FAILED' && 'text-destructive')}
+                            onClick={() => onMaintenance(issue)}>
+                            <span className="truncate">{issue.id === line.id
+                              ? t(issue.stage === 'FAILED' ? 'admin:lineCredentials.states.FAILED' : 'admin:lineCredentials.inProgress')
+                              : t(issue.stage === 'FAILED' ? 'admin:lineCredentials.relatedFailed' : 'admin:lineCredentials.relatedRunning', { name: issue.name })}</span>
+                          </Button>
+                        ))}
                         {!line.isPublic && (
                           <Badge
                             variant="outline"

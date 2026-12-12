@@ -84,6 +84,7 @@ const commonUi = {
   '@/components/ui/button': atoms('Button'),
   '@/components/ui/icon-button': atoms('IconButton'),
   '@/components/ui/badge': atoms('Badge'),
+  '@/components/ui/accordion': atoms('Accordion AccordionContent AccordionItem AccordionTrigger'),
   '@/components/ui/card': atoms('Card CardContent'),
   '@/components/ui/checkbox': atoms('Checkbox'),
   '@/components/ui/table': atoms('Table TableBody TableCell TableHead TableHeader TableRow'),
@@ -460,7 +461,7 @@ function pageHarness(items) {
     '@/components/shared/probe-task-dialog': atoms('ProbeTaskDialog'),
     '../nodes/use-nodes': { useAdminNodes: () => ({ data: [] }) },
     '../certificates/use-certificates': { useAdminCertificates: () => ({ data: { data: [] } }) },
-    './use-lines': { useAdminLines: query => { queries.push(query); return { data: { data: items, total: items.length } }; }, useLineMutations: () => mutators },
+    './use-lines': { useAdminLines: query => { queries.push(query); return { data: { data: items, total: items.length } }; }, useLineMutations: () => ({ ...mutators, refreshMaintenance() {} }) },
     './components/linked-line-dialog': atoms('LinkedLineDialog'), './components/line-form-dialog': atoms('LineFormDialog'),
     './components/line-speedtest-dialog': atoms('LineSpeedtestDialog'), './components/line-credentials-dialog': atoms('LineCredentialsDialog'),
     './components/lines-table': table, './components/lines-toolbar': toolbar, './line-credentials-contract': contract
@@ -494,6 +495,23 @@ test('actual line-row menu opens one selected credential dialog, including inact
   assert.equal(dialog.props.line.id, otherId);
   assert.equal(dialog.props.line.status, 'DISABLED');
   assert.deepEqual(h.mutations, []);
+});
+
+test('maintenance badges open the specific off-page relay and keep metadata patches narrow', async () => {
+  const failed = { ...line, name: 'Relay A', stage: 'FAILED', entryStopConfirmed: true };
+  const pending = { ...line, id: otherId, name: 'Relay B', stage: 'APPLYING_LANDING' };
+  const h = pageHarness([tableLine({ id: 'direct', type: 'DIRECT', maintenance: [failed, pending] })]);
+  for (const issue of [failed, pending]) {
+    const badge = h.nodes.find(node => node.type === 'Button' && text(node).includes(issue.name));
+    badge.props.onClick(); await tick();
+    const dialog = h.nodes.find(node => node.type === 'LineCredentialsDialog');
+    assert.equal(dialog.props.line.id, issue.id);
+    dialog.props.onOpenChange(false); await tick();
+  }
+  h.nodes.find(node => node.type === 'IconButton' && node.props['aria-label'] === translate('lines.editLine')).props.onClick();
+  await tick();
+  h.nodes.find(node => node.type === 'LineFormDialog').props.onSubmit({ name: 'new', type: 'DIRECT', entryPort: 443 }, true);
+  assert.equal(JSON.stringify(h.mutations[0].value), JSON.stringify({ id: 'direct', name: 'new' }));
 });
 
 test('table extraction preserves checkbox selection, filter reset, and existing row callbacks', async () => {
