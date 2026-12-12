@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { Badge } from '@/components/ui/badge';
+import { Accordion, AccordionContent, AccordionItem, AccordionTrigger } from '@/components/ui/accordion';
 import { formatDateTime } from '@/lib/utils';
 import { credentialErrorKeys, type LineCredentialStatus } from '../line-credentials-contract';
 
@@ -35,12 +36,25 @@ export function LineCredentialStatusDetails({ status }: { status: LineCredential
       {t(`lineCredentials.errors.${credentialErrorKeys[status.errorCode]}`)}
     </p>}
     <dl className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
-      {items.map(([label, value]) => <div key={label} className="min-w-0 space-y-1">
+      {items.slice(0, 4).map(([label, value]) => <div key={label} className="min-w-0 space-y-1">
         <dt className="text-sm text-muted-foreground">{label}</dt>
         <dd className="break-words text-sm font-medium [overflow-wrap:anywhere]">{value}</dd>
       </div>)}
     </dl>
-    <p className="text-xs text-muted-foreground">{t('lineCredentials.confirmationHelp')}</p>
     {status.state === 'FAILED' && <p className="text-sm text-destructive">{t('lineCredentials.failureHelp')}</p>}
+    <Accordion type="single" collapsible>
+      <AccordionItem value="diagnostics">
+        <AccordionTrigger>{t('lineCredentials.diagnostics')}</AccordionTrigger>
+        <AccordionContent>
+          <dl className="grid min-w-0 gap-3 sm:grid-cols-2">
+            {items.slice(4).map(([label, value]) => <div key={label} className="min-w-0">
+              <dt className="text-sm text-muted-foreground">{label}</dt>
+              <dd className="text-sm font-medium [overflow-wrap:anywhere]">{value}</dd>
+            </div>)}
+          </dl>
+          <p className="mt-3 text-xs text-muted-foreground">{t('lineCredentials.confirmationHelp')}</p>
+        </AccordionContent>
+      </AccordionItem>
+    </Accordion>
   </div>;
 }

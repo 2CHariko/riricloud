@@ -79,6 +79,7 @@ export interface LineQuery {
 export function useAdminLines(query: LineQuery = {}) {
   return useQuery({
     queryKey: ['admin', 'lines', query],
+    refetchInterval: result => result.state.data?.data.some(line => line.maintenance?.some(issue => issue.stage !== 'FAILED')) ? 5000 : false,
     queryFn: async () => (await api.get<{ data: ApiLine[]; total: number; page: number; pageSize: number }>('/admin/lines', { params: { page: 1, pageSize: 20, ...query } })).data
   });
 }
@@ -111,14 +112,26 @@ export function useLineMutations() {
     void queryClient.invalidateQueries({ queryKey: ['user'] });
     void queryClient.invalidateQueries({ queryKey: ['admin', 'proxy-pool'] });
   };
-  const onError = (error: unknown, fallback: string) => toast.error(extractErrorMessage(error, fallback));
+  const refreshMaintenance = () => {
+    void queryClient.invalidateQueries({ queryKey: ['admin', 'line-detail'] });
+    void queryClient.invalidateQueries({ queryKey: ['admin', 'lines'] });
+  };
+  const onError = (error: unknown, fallback: string) => {
+    const failure = (error as { response?: { status?: number; data?: { details?: { blockingLines?: { name: string }[] } } } })?.response;
+    const blockers = failure?.data?.details?.blockingLines;
+    if (failure?.status === 409) refreshMaintenance();
+    toast.error(extractErrorMessage(error, fallback), {
+      description: Array.isArray(blockers) && blockers.length
+        ? i18n.t('admin:lineCredentials.blocked', { names: blockers.map(item => item.name).join('、') }) : undefined
+    });
+  };
   const create = useMutation({
     mutationFn: async (payload: LinePayload) => (await api.post<{ line: ApiLine }>('/admin/lines', payload)).data,
     onSuccess: () => { toast.success(i18n.t('admin:lines.createSuccess')); invalidate(); },
     onError: (error: unknown) => onError(error, i18n.t('admin:lines.createFailed'))
   });
   const update = useMutation({
-    mutationFn: async ({ id, ...payload }: LinePayload & { id: string }) => (await api.patch<{ line: ApiLine }>(`/admin/lines/${id}`, payload)).data,
+    mutationFn: async ({ id, ...payload }: (LinePayload | Pick<LineAttributes, 'name' | 'tags' | 'sortOrder'>) & { id: string }) => (await api.patch<{ line: ApiLine }>(`/admin/lines/${id}`, payload)).data,
     onSuccess: () => { toast.success(i18n.t('admin:lines.saveSuccess')); invalidate(); },
     onError: (error: unknown) => onError(error, i18n.t('admin:lines.saveFailed'))
   });
@@ -147,7 +160,7 @@ export function useLineMutations() {
     onSuccess: () => { toast.success(i18n.t('admin:lines.reorderSuccess')); invalidate(); },
     onError: (error: unknown) => onError(error, i18n.t('admin:lines.reorderFailed'))
   });
-  return { create, update, remove, duplicate, testResolve, batchStatus, reorder };
+  return { create, update, remove, duplicate, testResolve, batchStatus, reorder, refreshMaintenance };
 }
 
 export function useRealityParameters() {

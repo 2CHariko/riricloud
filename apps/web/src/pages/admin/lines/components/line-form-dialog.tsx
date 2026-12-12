@@ -21,11 +21,14 @@ import { useGenerateRealityParameters } from './use-reality-parameters';
 import { LineAdvancedFields } from './line-advanced-fields';
 import { LineInboundFields } from './line-inbound-fields';
 import { defaultLineFormValues, lineFormSchema, lineToFormValues, newLineFormValues, toLinePayload, type LineFormValues } from './line-form-schema';
-import type { ApiCertificate, ProtocolType, ApiUpstreamNode } from '@/lib/api';
+import type { ApiCertificate, ProtocolType, ApiUpstreamNode, LineMaintenance } from '@/lib/api';
 import { LineProxyPoolField } from './line-proxy-pool-field';
 import { egressToFormValues, hasEgressDraft, supportsOwnEgress, type EgressFormValues } from './line-egress-schema';
 
+import { credentialErrorCode, credentialErrorKeys } from '../line-credentials-contract';
+
 interface LineFormDialogProps {
+  onMaintenance: (issue: LineMaintenance) => void;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   line: AdminLine | null;
@@ -33,12 +36,12 @@ interface LineFormDialogProps {
   lines: AdminLine[];
   certificates: ApiCertificate[];
   pending: boolean;
-  onSubmit: (payload: LinePayload) => void;
+  onSubmit: (payload: LinePayload, presentationOnly?: boolean) => void;
   initialUpstreamNode?: ApiUpstreamNode | null;
   createExternal?: boolean;
 }
 
-export function LineFormDialog({ open, onOpenChange, line, nodes, lines, certificates, pending, onSubmit, initialUpstreamNode, createExternal = false }: LineFormDialogProps) {
+export function LineFormDialog({ onMaintenance, open, onOpenChange, line, nodes, lines, certificates, pending, onSubmit, initialUpstreamNode, createExternal = false }: LineFormDialogProps) {
   const { t } = useTranslation(['admin', 'common']);
   const [tab, setTab] = useState('inbound');
   const [confirmPayload, setConfirmPayload] = useState<LinePayload | null>(null);
@@ -154,7 +157,12 @@ export function LineFormDialog({ open, onOpenChange, line, nodes, lines, certifi
       setTab('inbound');
       return;
     }
-    onSubmit(toLinePayload(values));
+    const payload = toLinePayload(values);
+    // 以初次载入的表单为准，避免完整表单补出的默认值把改名变成配置更新。
+    const initial = form.formState.defaultValues;
+    const presentationOnly = !!line && !!initial && Object.entries(form.getValues()).every(([key, value]) =>
+      ['name', 'tags', 'sortOrder'].includes(key) || JSON.stringify(value) === JSON.stringify(initial[key as keyof LineFormValues]));
+    onSubmit(payload, presentationOnly);
   };
 
   return (
@@ -163,6 +171,20 @@ export function LineFormDialog({ open, onOpenChange, line, nodes, lines, certifi
         <DialogHeader>
           <DialogTitle>{line ? t('admin:lines.editLine') : t('admin:lines.createLine')}</DialogTitle>
         </DialogHeader>
+        {detail.data?.maintenance?.map(issue => (
+          <div role="status" key={issue.id} className="flex flex-wrap items-center justify-between gap-2 rounded-md border bg-muted/40 p-3 text-sm">
+            <div className="min-w-0 flex-1 space-y-1 [overflow-wrap:anywhere]">
+              <p className="font-medium">{t(issue.stage === 'FAILED' ? 'admin:lineCredentials.relatedFailed' : 'admin:lineCredentials.relatedRunning', { name: issue.name })}</p>
+              {issue.dialPort && <p className="text-xs text-muted-foreground">{t('admin:lineCredentials.dialPort', { port: issue.dialPort })}</p>}
+              {issue.stage === 'FAILED' && <>
+                {issue.errorCode && <p className="text-destructive">{t(`admin:lineCredentials.errors.${credentialErrorKeys[credentialErrorCode(issue.errorCode) ?? 'UNKNOWN']}`)}</p>}
+                <p>{t(issue.entryStopConfirmed ? 'admin:lineCredentials.stopConfirmed' : 'admin:lineCredentials.stopUnconfirmed')}</p>
+              </>}
+              <p className="text-xs text-muted-foreground">{t(issue.stage === 'FAILED' ? 'admin:lineCredentials.repairNotice' : 'admin:lineCredentials.runningNotice')}</p>
+            </div>
+            <Button type="button" variant="outline" size="sm" onClick={() => onMaintenance(issue)}>{t('admin:lineCredentials.view')}</Button>
+          </div>
+        ))}
         <Form {...form}>
           <form noValidate onSubmit={form.handleSubmit(submit, (errors) => {
             if (Object.keys(errors).some((key) => key.startsWith('egress'))) setTab('advanced');

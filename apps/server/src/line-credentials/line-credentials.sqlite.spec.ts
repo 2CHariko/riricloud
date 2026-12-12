@@ -7,6 +7,7 @@ import type { PrismaService } from '../prisma/prisma.service';
 import type { HeartbeatData } from '../agent-gateway/agent-message';
 import { AgentService } from '../agent-gateway/agent-gateway.service';
 import { LineCredentialsService } from './line-credentials.service';
+import { LinesService } from '../lines/lines.service';
 import { revealRelayCredential } from './line-credential.types';
 
 const heartbeat = (version: number, running = true) => ({ appliedConfigVersion: version, kernelRunning: running }) as HeartbeatData;
@@ -48,6 +49,46 @@ describe('Line credential durable maintenance (SQLite)', () => {
     await service.heartbeat(nodeId, heartbeat(version));
   }
   async function complete(lineId = 'relay-a') { await service.prepare([lineId]); await stage('entry', lineId); await stage('landing', lineId); await stage('entry', lineId); }
+
+  it('allows validated target port repairs with unchanged topology and reports all blocking relays', async () => {
+    const lines = new LinesService(prisma as PrismaService, { pushConfigToAll: dispatch } as unknown as AgentService, undefined, undefined, service);
+    const target = { type: 'DIRECT' as const, entryNodeId: 'landing', tag: 'direct-test' };
+    await prisma.line.create({ data: { ...target, id: 'direct', name: 'direct', protocolType: 'VMESS', entryPort: 26827 } });
+    await prisma.line.updateMany({ where: { type: 'RELAY' }, data: { relayMode: 'TARGET_LINE', targetLineId: 'direct', landingNodeId: null, landingPort: null } });
+    await service.prepare(['relay-a', 'relay-b']);
+    await expect(lines.update('direct', { ...target, entryPort: 26828 })).rejects.toThrow('LINE_CREDENTIAL_MAINTENANCE_IN_PROGRESS');
+    await lines.update('direct', { name: 'renamed' });
+    await prisma.lineCredentialRotation.updateMany({ data: { stage: 'FAILED', failedStage: 'CONFIRMED', entryStopConfirmed: true } });
+    await prisma.lineCredentialRotation.update({ where: { lineId: 'relay-a' }, data: { entryStopConfirmed: false } });
+    await expect(lines.update('direct', { entryPort: 26828 })).rejects.toThrow('LINE_CREDENTIAL_MAINTENANCE_FAILED');
+    expect((await lines.detail('direct')).line.entryPort).toBe(26827);
+    await prisma.lineCredentialRotation.update({ where: { lineId: 'relay-a' }, data: { entryStopConfirmed: true } });
+    await lines.update('direct', { ...target, entryPort: 26828 });
+    const result = await lines.detail('direct');
+    expect(result.line.entryPort).toBe(26828);
+    expect(result.line.maintenance.map(issue => issue.dialPort)).toEqual([26828, 26828]);
+    await lines.update('direct', { endpointOverrideEnabled: true, serverHost: 'target.example', serverPort: 443 });
+    await prisma.line.update({ where: { id: 'relay-a' }, data: { landingEndpointOverrideEnabled: true, landingServerHost: 'override.example', landingServerPort: 444 } });
+    const page = await lines.list({ type: 'DIRECT', pageSize: 1 });
+    expect(page.data[0].maintenance.map(issue => issue.dialPort)).toEqual([444, 443]);
+    expect(JSON.stringify(page.data[0].maintenance)).not.toContain('override.example');
+    await expect(lines.update('direct', { protocolType: 'VLESS', params: { tls: { enabled: false, mode: 'none' } } })).rejects.toThrow('LINE_CREDENTIAL_PUBLIC_TLS_REQUIRED');
+    expect((await lines.detail('direct')).line.protocolType).toBe('VMESS');
+    await expect(lines.update('direct', { tag: 'different' })).rejects.toMatchObject({
+      response: { message: 'LINE_CREDENTIAL_MAINTENANCE_FAILED', details: { blockingLines: expect.arrayContaining([
+        expect.objectContaining({ id: 'relay-a' }), expect.objectContaining({ id: 'relay-b' })
+      ]) } }
+    });
+    expect(await prisma.lineCredentialRotation.count({ where: { stage: 'FAILED' } })).toBe(2);
+  });
+
+  it('persists the safe topology failure even after the original condition clears', async () => {
+    await complete();
+    await prisma.node.update({ where: { id: 'landing' }, data: { configOverride: '{"route":{}}' } });
+    await service.prepare(['relay-a']);
+    await prisma.node.update({ where: { id: 'landing' }, data: { configOverride: null } });
+    expect(await service.status('relay-a')).toMatchObject({ state: 'FAILED', errorCode: 'LINE_CREDENTIAL_CONFIG_OVERRIDE' });
+  });
 
   it('initializes per-line encrypted random identities and keeps entry stopped until both runtimes confirm', async () => {
     const views = await service.prepare(['relay-a', 'relay-b']);

@@ -105,7 +105,20 @@ export interface ApiEffectiveEgress {
   proxy: ApiEgressProxy | null;
 }
 
+export interface LineMaintenance {
+  dialPort: number | null;
+  id: string;
+  name: string;
+  type: LineType;
+  relayMode: RelayMode | null;
+  status: LineStatus;
+  stage: string;
+  errorCode: string | null;
+  entryStopConfirmed: boolean;
+}
+
 export interface ApiLine {
+  maintenance?: LineMaintenance[];
   id: string;
   name: string;
   tag: string | null;

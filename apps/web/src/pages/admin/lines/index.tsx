@@ -2,7 +2,7 @@ import * as React from 'react';
 import { useLocation, useSearchParams } from 'react-router-dom';
 import { Activity, GitBranch } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { ApiUpstreamNode, LineStatus, LineType } from '@/lib/api';
+import type { ApiUpstreamNode, LineMaintenance, LineStatus, LineType } from '@/lib/api';
 import { certificateReturnPath } from '@/lib/certificate-navigation';
 import { usePublicSettings } from '@/lib/public-settings';
 import { CertificateReturnLink } from '@/components/shared/certificate-return-link';
@@ -36,6 +36,7 @@ export default function AdminLinesPage() {
   const [deleting, setDeleting] = React.useState<AdminLine | null>(null);
   const [speedtestingLine, setSpeedtestingLine] = React.useState<AdminLine | null>(null);
   const [batchProbeOpen, setBatchProbeOpen] = React.useState(false);
+  const [related, setRelated] = React.useState<LineMaintenance | null>(null);
   const [credentialsLineId, setCredentialsLineId] = React.useState<string | null>(null);
   const [initialUpstreamNode, setInitialUpstreamNode] = React.useState<ApiUpstreamNode | null>(null);
   const location = useLocation();
@@ -73,10 +74,14 @@ export default function AdminLinesPage() {
   const { data: certificates } = useAdminCertificates();
   const { data: publicSettings } = usePublicSettings();
   const unitConversion = publicSettings?.speedLimitUnitConversionEnabled !== false;
-  const { create, update, remove, duplicate, testResolve, batchStatus, reorder } =
+  const { create, update, remove, duplicate, testResolve, batchStatus, reorder, refreshMaintenance } =
     useLineMutations();
   const lines = data?.data ?? [];
-  const credentialsLine = lines.find(line => line.id === credentialsLineId);
+  const credentialsLine = lines.find(line => line.id === (related?.id ?? credentialsLineId)) ?? related;
+  const openMaintenance = (issue: LineMaintenance) => {
+    setCredentialsLineId(null);
+    setRelated(issue);
+  };
   const credentialsLineRemoved = Boolean(credentialsLineId && data && (!credentialsLine || !isCredentialLine(credentialsLine)));
   React.useEffect(() => { if (credentialsLineRemoved) setCredentialsLineId(null); }, [credentialsLineRemoved]);
   const busy = create.isPending || update.isPending;
@@ -179,6 +184,7 @@ export default function AdminLinesPage() {
         onToggleAll={toggleAll} onToggleSelected={toggleSelected}
         onStatusChange={(id, nextStatus) => batchStatus.mutate({ ids: [id], status: nextStatus })}
         onSpeedtest={setSpeedtestingLine}
+        onMaintenance={openMaintenance}
         actions={{
           resolving: testResolve.isPending, duplicating: duplicate.isPending, reordering: reorder.isPending,
           onSpeedtest: setSpeedtestingLine, onEdit: openEdit, onDelete: setDeleting,
@@ -202,15 +208,18 @@ export default function AdminLinesPage() {
           if (!open) setInitialUpstreamNode(null);
         }}
         line={editing}
+        onMaintenance={openMaintenance}
         initialUpstreamNode={initialUpstreamNode}
         nodes={nodes ?? []}
         lines={lines}
         certificates={certificates?.data ?? []}
         pending={busy}
-        onSubmit={(payload) =>
+        onSubmit={(payload, presentationOnly) =>
           editing
             ? update.mutate(
-                { id: editing.id, ...payload },
+                presentationOnly
+                  ? { id: editing.id, name: payload.name, tags: payload.tags, sortOrder: payload.sortOrder }
+                  : { id: editing.id, ...payload },
                 {
                   onSuccess: () => {
                     setFormOpen(false);
@@ -229,7 +238,11 @@ export default function AdminLinesPage() {
 
       {credentialsLine && <LineCredentialsDialog
         key={credentialsLine.id} line={credentialsLine} open
-        onOpenChange={open => { if (!open) setCredentialsLineId(null); }}
+        onOpenChange={open => { if (!open) {
+          setCredentialsLineId(null);
+          setRelated(null);
+          refreshMaintenance();
+        } }}
       />}
 
       <LineSpeedtestDialog

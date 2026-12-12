@@ -980,3 +980,9 @@ Master同时最多16个活动任务，每节点最多4个；异步查询开始�
 ### 6.5 真实两跳验收范围
 
 `relay-path.native.spec.ts` 以 VMess 为代表，对 PROTOCOL_PROXY 与 TARGET_LINE 各运行真实 Sing-box entry/landing 两个进程及真实 Mihomo。业务配置由实际 SubscriptionService、AgentService、LineCredentialsService 和全量迁移的临时双库生成，仅隔离统计 API 端口；业务认证及路由保持原样。覆盖真实 HTTP 204、入口撤权、跨线错配、轮换后旧入口拒绝和无 DIRECT 回退；独立合法订阅控制流在失败前后证明两端仍就绪。其它协议认证由独立落地 native 套件验证，不把一跳认证宣称为全部协议两跳已逐项实测。
+
+### 管理端线路编辑与维护冲突
+
+管理员线路列表和单条详情新增 `maintenance[]`，合并源线路与以它为目标的进行中或失败任务，独立于筛选和分页。元素仅含源线路 id、name、type、status、relayMode、targetLineId、stage、errorCode、entryStopConfirmed 和 dialPort。dialPort 为桥接中继当前配置拨号端口（落地地址覆盖端口、目标对外端口、目标监听端口依次优先），其他模式为 null，不代表运行确认。
+
+PATCH 只改 name、tags、sortOrder 时无需重发配置。连接参数在维护中不可改；失败后仅在所有相关入口确认停线且事务内修正后的中继校验通过时允许保存，仍须显式重试维护。更换节点、目标、类型、模式、入站 tag 或删除在两种状态下均被保护。409 的 message 区分 LINE_CREDENTIAL_MAINTENANCE_IN_PROGRESS 和 LINE_CREDENTIAL_MAINTENANCE_FAILED，details.blockingLines 复用摘要。准备期间线路已被修改返回 LINE_EDIT_STALE。配置校验错误仅返回安全业务码。

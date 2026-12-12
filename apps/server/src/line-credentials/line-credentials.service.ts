@@ -13,6 +13,17 @@ import { credentialFingerprint, credentialVersionForRotation, expectedRotationNo
 
 const credentialLineSelect = { ...relayLineSelect, tag: true, targetLine: { select: { ...relayLineSelect.targetLine.select, tag: true } } } as const;
 
+const configurationCodes = new Set([
+  'LINE_CREDENTIAL_TARGET_UNAVAILABLE', 'LINE_CREDENTIAL_CONFIG_OVERRIDE', 'LINE_CREDENTIAL_UNSUPPORTED',
+  'LINE_CREDENTIAL_SHARED_TARGET_UNSUPPORTED', 'LINE_CREDENTIAL_PUBLIC_TLS_REQUIRED',
+  'LINE_CREDENTIAL_TOPOLOGY_CHANGED', 'LINE_CREDENTIAL_INITIALIZATION_FAILED'
+]);
+
+function configurationCode(error: unknown) {
+  return error instanceof ConflictException && configurationCodes.has(error.message)
+    ? error.message : 'LINE_CREDENTIAL_CONFIGURATION_INVALID';
+}
+
 @Injectable()
 export class LineCredentialsService implements OnModuleInit, OnModuleDestroy {
   private readonly logger = new Logger(LineCredentialsService.name);
@@ -53,7 +64,7 @@ export class LineCredentialsService implements OnModuleInit, OnModuleDestroy {
     return line;
   }
   private audit(row: LineCredentialRotation, event: string) {
-    this.logs?.enqueue({ source: 'SERVER', module: 'LineCredential', level: row.stage === 'FAILED' ? 'ERROR' : 'INFO', message: event, metadata: { lineId: row.lineId, operationId: row.operationId, version: row.targetVersion, stage: row.stage, errorCode: row.errorCode, operatorId: row.requestedById } });
+    this.logs?.enqueue({ source: 'SERVER', module: 'LineCredential', level: row.stage === 'FAILED' ? 'ERROR' : 'INFO', message: event, metadata: { lineId: row.lineId, operationId: row.operationId, version: row.targetVersion, stage: row.stage, failedStage: row.failedStage, entryNodeId: row.entryNodeId, landingNodeId: row.landingNodeId, errorCode: row.errorCode, operatorId: row.requestedById } });
   }
   private async dispatch(ids: string[]) {
     if (!this.stopped && this.dispatcher) await this.dispatcher([...new Set(ids)]).catch(() => this.logger.warn('Relay credential configuration dispatch failed'));
@@ -110,7 +121,7 @@ export class LineCredentialsService implements OnModuleInit, OnModuleDestroy {
   async status(lineId: string) {
     const line = await this.loadLine(lineId);
     let configurationError: string | null = null;
-    try { relayTopology(line); } catch (error) { configurationError = error instanceof ConflictException && /^LINE_CREDENTIAL_[A-Z_]+$/.test(error.message) ? error.message : 'LINE_CREDENTIAL_CONFIGURATION_INVALID'; }
+    try { relayTopology(line); } catch (error) { configurationError = configurationCode(error); }
     const row = await this.prisma.lineCredentialRotation.findUnique({ where: { lineId } });
     if (!row) return { lineId, operationId: null, state: configurationError ? 'UNAVAILABLE' : 'NOT_INITIALIZED', activeVersion: null, targetVersion: null, errorCode: configurationError, entryStopConfirmed: false, accepted: false, confirmedAt: null };
     return { lineId, operationId: row.operationId, state: row.stage, activeVersion: row.stage === 'CONFIRMED' ? row.targetVersion : row.fromVersion, targetVersion: row.targetVersion, errorCode: configurationError ?? row.errorCode, failedStage: row.failedStage, entryNodeId: row.entryNodeId, landingNodeId: row.landingNodeId, previousEntryNodeId: row.previousEntryNodeId, previousLandingNodeId: row.previousLandingNodeId, entryStopConfirmed: row.entryStopConfirmed, accepted: row.accepted, deadlineAt: row.deadlineAt.toISOString(), confirmedAt: row.confirmedAt?.toISOString() ?? null };
@@ -129,9 +140,9 @@ export class LineCredentialsService implements OnModuleInit, OnModuleDestroy {
         const topology = relayTopology(line);
         const previous = rotations.get(line.id);
         if (!previous || previous.entryNodeId !== topology.entryNodeId || previous.landingNodeId !== topology.landingNodeId || previous.targetLineId !== topology.targetLineId || previous.entryTag !== resolveLineTags(line).entry || previous.landingTag !== (line.relayMode === 'TARGET_LINE' && line.targetLine ? resolveLineTags(line.targetLine).direct : resolveLineTags(line).landing)) rotations.set(line.id, await this.ensure(line));
-      } catch {
+      } catch (error) {
         const previous = rotations.get(line.id);
-        if (previous && previous.stage !== 'FAILED') rotations.set(line.id, await this.fail(previous, 'LINE_CREDENTIAL_CONFIGURATION_INVALID'));
+        if (previous && previous.stage !== 'FAILED') rotations.set(line.id, await this.fail(previous, configurationCode(error)));
       }
     }
     const records = await this.prisma.lineCredential.findMany({ where: { lineId: { in: ids }, status: { not: 'REVOKED' } } });
@@ -339,8 +350,54 @@ export class LineCredentialsService implements OnModuleInit, OnModuleDestroy {
     const active = await tx.lineCredentialRotation.findFirst({ where: { stage: { in: [...RUNNING_ROTATION_STAGES, 'FAILED'] }, OR: [{ entryNodeId: nodeId }, { landingNodeId: nodeId }, { previousEntryNodeId: nodeId }, { previousLandingNodeId: nodeId }] }, select: { id: true } });
     if (active) throw new ConflictException('LINE_CREDENTIAL_MAINTENANCE_IN_PROGRESS');
   }
-  async assertEditable(lineId: string, topologyChange = false, tx: Prisma.TransactionClient = this.prisma) {
-    const active = await tx.lineCredentialRotation.findFirst({ where: { OR: [{ lineId }, { targetLineId: lineId }], stage: { in: topologyChange ? [...RUNNING_ROTATION_STAGES, 'FAILED'] : RUNNING_ROTATION_STAGES } }, select: { id: true } });
-    if (active) throw new ConflictException('LINE_CREDENTIAL_MAINTENANCE_IN_PROGRESS');
+  // 按源线路与目标线路同时索引，分页和搜索不会隐藏页外的关联中继。
+  async maintenance(ids: string[], tx: Prisma.TransactionClient = this.prisma) {
+    const rows = await tx.lineCredentialRotation.findMany({
+      where: { OR: [{ lineId: { in: ids } }, { targetLineId: { in: ids } }], stage: { in: [...RUNNING_ROTATION_STAGES, 'FAILED'] } },
+      select: {
+        targetLineId: true, stage: true, entryStopConfirmed: true, errorCode: true,
+        line: { select: {
+          id: true, name: true, type: true, relayMode: true, status: true,
+          landingEndpointOverrideEnabled: true, landingServerHost: true, landingServerPort: true,
+          targetLine: { select: { entryPort: true, endpointOverrideEnabled: true, serverPort: true } }
+        } }
+      },
+      orderBy: { lineId: 'asc' }
+    });
+    const summaries = rows.map(({ line, ...state }) => {
+      const { id, name, type, status, relayMode, targetLine } = line;
+      // 对齐 AgentService 的桥接出站端口优先级，不把主机地址或协议配置暴露给摘要。
+      const relayPort = line.landingEndpointOverrideEnabled && line.landingServerHost ? line.landingServerPort : null;
+      const targetPort = targetLine?.endpointOverrideEnabled ? targetLine.serverPort : null;
+      const dialPort = targetLine ? relayPort ?? targetPort ?? targetLine.entryPort : null;
+      return { id, name, type, status, relayMode, dialPort, ...state };
+    });
+    const result = new Map<string, typeof summaries>();
+    for (const item of summaries) {
+      for (const id of new Set([item.id, item.targetLineId])) {
+        if (!id) continue;
+        const group = result.get(id) ?? [];
+        group.push(item);
+        result.set(id, group);
+      }
+    }
+    return result;
+  }
+
+  async assertEditable(lineId: string, topologyChange = false, tx: Prisma.TransactionClient = this.prisma, repair = false) {
+    const issues = (await this.maintenance([lineId], tx)).get(lineId) ?? [];
+    const blockingLines = issues.filter(item => item.stage !== 'FAILED' || topologyChange || (repair && !item.entryStopConfirmed));
+    if (blockingLines.length) {
+      const running = blockingLines.some(item => item.stage !== 'FAILED');
+      throw new ConflictException({
+        statusCode: 409, message: running ? 'LINE_CREDENTIAL_MAINTENANCE_IN_PROGRESS' : 'LINE_CREDENTIAL_MAINTENANCE_FAILED',
+        details: { blockingLines }
+      });
+    }
+    // 在同一事务内校验修复后的落地与认证约束。失败时回滚，不解除停线或自动轮换。
+    if (repair && issues.length) {
+      const relays = await tx.line.findMany({ where: { id: { in: issues.map(item => item.id) } }, select: credentialLineSelect });
+      for (const relay of relays) relayTopology(relay);
+    }
   }
 }
